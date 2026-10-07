@@ -1,3 +1,7 @@
+// The disk-authoritative conversation cache (park-on-displacement): behaviour tests over real session files.
+// A parked conversation lives only on disk (format v1); the cache holds a RAM manifest of key hashes.  Park =
+// write to disk and free the RAM; restore = read back, re-verify token-exactly, triage the failures; active
+// turns touch nothing.
 #include "strata/core/conversation_cache.hpp"
 
 #include <cstdio>
@@ -65,7 +69,8 @@ int main() {
     }
     {
         // a parked conversation's K/V buffer (16 MiB, as captured) grows by one turn: the reserve for later turns is
-        // an eighth of the buffer at most, not another 16 MiB segment
+        // an eighth of the buffer at most, not another 16 MiB segment  (upstream #2265's buffer bound; the buffer
+        // change this tests came in with the 0.1.45 merge and is alive in the disk cache's snapshots)
         ConversationBuffer bytes;
         bytes.resize(ConversationBuffer::segment_bytes, 3);
         const size_t captured = bytes.bytes();
@@ -100,456 +105,55 @@ int main() {
         check(segments <= 64, "256 turns of 1 MiB take far fewer than 256 segments");
     }
     {
-        ConversationKv layer;
-        layer.k.resize(400);
-        std::vector<ConversationKv> layers;
-        layers.push_back(std::move(layer));
-        const size_t retained = layers.capacity()*sizeof(ConversationKv) + layers[0].bytes();
-        const size_t parked = image({1,2,3}).bytes();
-        ConversationCache cache(retained + parked, 4);
-        check(cache.put(image({1,2,3})), "park before retaining active storage");
-        cache.retain(std::move(layers), 16);
-        check(cache.bytes() == retained + parked && cache.size() == 1, "active retained storage consumes bytes but no parked slot");
-        cache.limit_reuse(9); cache.limit_reuse(12);
-        auto reuse = cache.take_reuse();
-        check(reuse.unchanged_tokens == 9, "a later continuation cannot undo a rewind's dirty boundary");
-        check(cache.bytes() == parked, "taking retained buffers releases their budget accounting");
-        cache.retain(std::move(reuse.kv), 16);
-        check(!cache.can_fit(parked),"retained storage is counted when checking a capture without eviction");
-        check(cache.retained_bytes() == retained && cache.size() == 1 && cache.evictions() == 0,
-              "optional reuse admission does not evict or release anything");
-        check(!cache.can_fit(SIZE_MAX) && !cache.can_fit(1,SIZE_MAX),"non-mutating reservation rejects overflow");
-        check(cache.make_room(parked), "reservation can discard optional active buffers");
-        check(cache.retained_bytes() == 0 && cache.size() == 1 && cache.evictions() == 0,
-              "pressure drops retained storage before evicting parked conversations");
-    }
-    const std::vector<int64_t> a = {1, 2, 3, 4}, b = {9, 8, 7, 6};
-    {
-        ConversationCache cache(1024, 2);
-        check(cache.put(image({1, 2, 3})), "park A");
-        check(cache.put(image({9, 8, 7})), "park B");
-        auto match = cache.best(a, {}, true);
-        check(match.tokens == 3 && match.live, "A/B/A: recover A");
-        auto restored = cache.take(match.index);
-        check(restored.live.ids == std::vector<int32_t>({1, 2, 3}), "taking selected A preserves identity");
-        check(cache.size() == 1 && cache.best(b, {}, true).tokens == 3, "B remains parked");
-        check(cache.bytes() == image({9,8,7}).bytes(), "byte accounting after take");
-        check(cache.put(std::move(restored)), "park returned A as newest");
-        check(cache.put(image({5, 6})), "evict oldest by slot limit");
-        check(cache.best(b, {}, true).tokens == 0 && cache.best(a, {}, true).tokens == 3, "B evicted before A");
-        check(cache.evictions() == 1, "eviction counter");
-    }
-    {
-        // evict_oldest(): the physical-RAM admission gate in generate.cpp frees parked conversations
-        // one at a time and re-checks the host's free memory, so this has to be exactly the oldest-first
-        // step make_room() takes - same accounting, same counters - and it has to stop at empty.
-        ConversationCache cache(4096, 4);
-        cache.put(image({1, 2, 3}));
-        cache.put(image({9, 8, 7}));
-        check(cache.size() == 2 && cache.slots() == 4, "slots() reports the configured limit");
-        const size_t both = cache.bytes();
-        check(cache.evict_oldest(), "evict_oldest reports an eviction");
-        check(cache.size() == 1 && cache.evictions() == 1, "evict_oldest drops exactly one, oldest first");
-        check(cache.best(a, {}, true).tokens == 0 && cache.best(b, {}, true).tokens == 3,
-              "the oldest conversation went, the newest stayed");
-        check(cache.bytes() == both - image({1, 2, 3}).bytes(), "evict_oldest releases the entry's bytes");
-        cache.evict_oldest();
-        check(cache.size() == 0 && cache.bytes() == 0, "evicting the last parked conversation empties the cache");
-        check(!cache.evict_oldest(), "the gate's loop can reach an empty cache: false");
-        check(cache.size() == 0 && cache.evictions() == 2, "evict_oldest on an empty cache is a no-op");
-    }
-    {   // the RAM gate's eviction skips a conversation that holds a pinned shared prefix, and says so (false)
-        ConversationCache cache(1 << 20, 4);
-        auto pinned = image({1, 2, 3});
-        pinned.checkpoints.push_back(ConversationCheckpoint{});
-        pinned.checkpoints.back().ids = {1, 2};
-        pinned.checkpoints.back().pinned = true;
-        pinned.checkpoints.back().gdn.resize(64, 1);
-        cache.put(std::move(pinned));
-        cache.put(image({9, 8, 7}));
-        check(cache.evict_oldest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
-        check(!cache.evict_oldest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
-        // #879: after non-finite logits every parked conversation goes, the pinned one too
-        cache.put(image({4, 5, 6}));
-        std::vector<ConversationKv> kv(1);
-        kv[0].cells = 3;
-        kv[0].k.resize(64, 1);
-        cache.retain(std::move(kv), 3);
-        check(cache.retained_bytes() > 0, "a retained K/V before clear()");
-        check(cache.clear() == 2, "clear() reports how many were parked");
-        check(cache.size() == 0 && cache.bytes() == 0 && cache.retained_bytes() == 0, "clear() leaves nothing parked");
-        check(cache.best(std::vector<int64_t>{1, 2, 3, 4}, {}, true).tokens == 0, "a cleared cache matches nothing");
-        check(cache.clear() == 0, "clear() on an empty cache");
-    }
-    {
-        auto s = image({1, 2, 3});
-        ConversationCheckpoint cp;
-        cp.ids = {1, 2};
-        s.checkpoints.push_back(cp);
-        ConversationCache cache(4096, 4);
-        cache.put(std::move(s));
-        auto match = cache.best(std::vector<int64_t>{1, 2, 9, 4}, {}, true);
-        check(match.tokens == 2 && !match.live, "edited suffix falls back to parked checkpoint");
-        check(cache.best(a, {}, true).tokens == 3, "live prefix beats shorter checkpoint");
-        check(cache.best(a, {}, false).tokens == 0, "steering mode is isolated");
-        check(cache.best(std::vector<int64_t>{1, 2}, {}, true).tokens == 0, "equal-length checkpoint cannot consume last token");
-        check(cache.best(std::vector<int64_t>{1}, {}, true).tokens == 0, "short prompt cannot match");
-        check(cache.best(std::vector<int64_t>{}, {}, true).tokens == 0, "empty prompt cannot match");
-        cache.put(image({1, 2, 3}));
-        check(cache.best(a, {}, true).index == 1, "ties prefer most recently parked");
-    }
-    {
-        auto s = image({1, 2, 3});
-        s.live.imgs = {{1, 123}};
-        ConversationCache cache(1024, 3);
-        cache.put(std::move(s));
-        check(cache.best(a, {{1,123}}, true).tokens == 3, "same image can resume");
-        check(cache.best(a, {{1,124}}, true).tokens == 0, "different image pixels invalidate same pad tokens");
-        check(cache.best(a, {}, true).tokens == 0, "missing image invalidates prefix");
-        check(cache.best(a, {{1,123},{2,45}}, true).tokens == 0, "additional image in cached prefix invalidates");
-        check(cache.best(a, {{1,123},{3,45}}, true).tokens == 3, "image after cached prefix does not invalidate");
-    }
-    {
-        const size_t one = image({1,2,3}).bytes();
-        ConversationCache cache(one*2, 8);
-        cache.put(image({1,2,3})); cache.put(image({9,8,7}));
-        check(cache.bytes() == one*2, "budget holds two exact-sized images");
-        auto held = cache.take(cache.best(a, {}, true).index);
-        check(cache.make_room(one, held.bytes()), "count in-flight image when reserving outgoing snapshot");
-        check(cache.size() == 0, "in-flight reservation evicts otherwise fitting B");
-        check(cache.put(image({5,6,7}), held.bytes()), "insert with in-flight accounting");
-        check(cache.bytes()+held.bytes() <= one*2, "exchange obeys byte budget");
-        check(!cache.make_room(one+1, one), "oversized exchange rejected");
-        check(cache.size() == 1, "oversized snapshot does not evict useful entries");
-        auto huge = image({1}); huge.live.gdn.resize(one*3);
-        check(!cache.put(std::move(huge)), "oversized image rejected");
-        check(cache.size() == 1, "oversized put leaves cache unchanged");
-        check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
-    }
-    {
-        // #342: MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state
-        // (its reply as generated, which the next request re-rendered) with a chain that holds that turn's
-        // boundary checkpoint; the copy a turn back adds only that stale tail and is dropped, so MAIN survives.
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        auto with = [](std::vector<int32_t> prefix, std::initializer_list<int32_t> more) {
-            prefix.insert(prefix.end(), more); return prefix;
+        // the transient K/V retention between a restore and the next park, with the later stages of a layer split
+        auto kv = [](size_t n) {
+            std::vector<ConversationKv> v(2);
+            for (auto& l : v) l.k.resize(n, 1);
+            return v;
         };
-        const std::vector<int32_t> root = {1, 2, 3, 4};
-        SavedConversation main = image({});
-        main.live.ids = with(with(root, {10, 11, 12}), {13, 14});
-        main.checkpoints = {cp(root), cp(with(root, {10, 11, 12}))};
-        const size_t big = 1 << 20;
-        ConversationCache cache(big, 4);
-        check(cache.put(std::move(main)), "park MAIN");
-        std::vector<int32_t> history = with(root, {20});         // SUB's conversation so far, re-rendered
-        std::vector<ConversationCheckpoint> chain = {cp(root)};
-        for (int turn = 1; turn <= 9; ++turn) {
-            chain.push_back(cp(history));                        // the turn boundary the next request resumes from
-            SavedConversation sub = image({});
-            sub.live.ids = with(history, {900, (int32_t) turn});   // + the reply with its thinking (stale tail)
-            sub.checkpoints = chain;
-            check(cache.put(std::move(sub)), "park SUB turn");
-            check(cache.size() <= 2, "one parked copy of SUB at a time");
-            history = with(history, {30, (int32_t) turn});       // the reply as the next request renders it
-        }
-        check(cache.evictions() == 0 && cache.superseded() == 8, "8 superseded copies dropped, nothing evicted");
-        const auto m = cache.best(with(with(root, {10, 11, 12}), {13, 14, 15}), {}, true);
-        check(m.tokens == 9 && m.live, "MAIN still restores in full");
-        const auto s = cache.best(with(history, {40}), {}, true);
-        check(s.tokens == (int64_t) history.size() - 2, "SUB resumes from its last turn boundary");
+        ConversationCache cache(true, 1 << 20);
+        std::vector<std::vector<ConversationKv>> stage_kv;
+        stage_kv.push_back(kv(1000));
+        stage_kv.push_back(kv(2000));
+        cache.retain(kv(500), 40, std::move(stage_kv));
+        check(cache.retained_bytes() >= 2 * (500 + 1000 + 2000), "retained bytes count every stage");
+        cache.limit_reuse(30);
+        auto r = cache.take_reuse();
+        check(r.kv.size() == 2 && r.stages.size() == 2 && r.unchanged_tokens == 30 &&
+              r.stages[0].unchanged_tokens == 30 && r.stages[1].unchanged_tokens == 30 &&
+              r.stages[1].captured_tokens == 40, "every stage's reuse is limited to the first rewrite");
+        check(cache.retained_bytes() == 0, "taken once");
+        std::vector<std::vector<ConversationKv>> big;
+        big.push_back(kv(1 << 20));
+        cache.retain(kv(500), 40, std::move(big));
+        check(cache.retained_bytes() == 0, "a stage's K/V over the budget drops the whole reuse");
+        std::vector<std::vector<ConversationKv>> one;
+        one.push_back(kv(100));
+        cache.retain(kv(500), 40, std::move(one));
+        cache.limit_reuse(0);
+        check(cache.retained_bytes() == 0, "a rewrite from the start drops every stage's reuse");
+        cache.retain(kv(500), 40);
+        r = cache.take_reuse();
+        check(r.kv.size() == 2 && r.stages.empty(), "no layer split: no stage reuse, as before");
+        ConversationCache no_budget(true, 0);
+        no_budget.retain(kv(500), 40);
+        check(no_budget.retained_bytes() == 0, "without a retention budget nothing is retained");
     }
     {
-        // holds(): what an idle batch slot holds is parked already (or a continuation of it is)
-        auto s = image({1, 2, 3, 4, 5});
-        ConversationCheckpoint cp;
-        cp.ids = {1, 2, 3};
-        s.checkpoints.push_back(cp);
-        ConversationCache cache(4096, 4);
-        cache.put(std::move(s));
-        check(cache.holds(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, true), "the parked live state itself");
-        check(cache.holds(std::vector<int32_t>{1, 2, 3, 4}, {}, true), "a prefix of the parked live state");
-        check(cache.holds(std::vector<int32_t>{1, 2}, {}, true), "a prefix of a parked checkpoint");
-        check(!cache.holds(std::vector<int32_t>{1, 2, 3, 4, 5, 6}, {}, true), "a longer state is not held");
-        check(!cache.holds(std::vector<int32_t>{1, 2, 9}, {}, true), "a diverging state is not held");
-        check(!cache.holds(std::vector<int32_t>{}, {}, true), "an empty state is never held");
-        check(!cache.holds(std::vector<int32_t>{1, 2, 3}, {}, false), "steering mode is isolated");
-        check(!cache.holds(std::vector<int32_t>{1, 2, 3}, {{1, 77}}, true), "a slot with pictures is not held by a text image");
-        auto p = image({1, 2, 3, 4});
-        p.live.imgs = {{1, 77}, {3, 78}};
-        cache.put(std::move(p));
-        check(cache.holds(std::vector<int32_t>{1, 2, 3}, {{1, 77}}, true), "pictures below the state must match");
-        check(!cache.holds(std::vector<int32_t>{1, 2, 3, 4}, {{1, 77}}, true), "a picture inside the state that the slot lacks");
-    }
-    {
-        // The 2026-10-14 four-conversation measurement replayed at policy level: two batch slots, four parked
-        // entries, conversations A..D.  Each has a prompt P (8 tokens; the read's periodic checkpoint at 4), a first
-        // reply R1 (3 tokens; the slot holds P + 2 of them), the next turn as the client renders it (P + R1 + end +
-        // header: 14 tokens, the read's turn checkpoint at 12), a second reply R2 (4 tokens; the slot holds 17) and
-        // a third turn (21 tokens).  The engine parks the MAIN session (the prompt as read, plus the admission's
-        // token) whenever another conversation displaces it; the replies are decoded in the slots.  Measured:
-        // A's third turn found 199584 of 199839 held tokens (its prompt-read state), B found nothing.
-        //   slot_parks:   an idle slot parks what it holds before an admission overwrites it
-        //   checks_back:  a slot that gives "all it holds" back to the main session gives its checkpoints with it,
-        //                 so the chain still supersedes (#342) the parked copies a turn back
-        auto replay = [&](bool slot_parks, bool checks_back) {
-            std::vector<std::vector<int32_t>> full(4);
-            for (int c = 0; c < 4; ++c) {
-                for (int32_t t = 1; t <= 8; ++t) full[(size_t) c].push_back(c * 100 + t);
-                for (int32_t t : {21, 22, 23, 9, 31, 32, 41, 42, 43, 44, 9, 51, 52}) full[(size_t) c].push_back(c * 100 + t);
-            }
-            auto st = [&](int c, size_t n) { return std::vector<int32_t>(full[(size_t) c].begin(), full[(size_t) c].begin() + (std::ptrdiff_t) n); };
-            auto cp = [&](int c, size_t n) { ConversationCheckpoint k; k.ids = st(c, n); return k; };
-            auto park = [&](ConversationCache& cache, int c, size_t n, const std::vector<size_t>& cks) {
-                SavedConversation s = image({});
-                s.live.ids = st(c, n);
-                for (size_t k : cks) s.checkpoints.push_back(cp(c, k));
-                check(cache.put(std::move(s)), "the replay's parks all fit the budget");
-            };
-            auto restore = [&](ConversationCache& cache, int c, size_t prompt) -> int64_t {
-                const auto m = cache.best(st(c, prompt), {}, true);
-                if (m.tokens > 0) cache.take(m.index);
-                return m.tokens;
-            };
-            // the main chain after a slot gave "all it holds" back: its checkpoints, or none
-            auto back = [&](const std::vector<size_t>& slot_cks) { return checks_back ? slot_cks : std::vector<size_t>{}; };
-            auto slot_park = [&](ConversationCache& cache, int c, size_t n, const std::vector<size_t>& cks) {
-                if (slot_parks && !cache.holds(st(c, n), {}, true)) park(cache, c, n, cks);
-            };
-            enum { A, B, C, D };
-            ConversationCache cache(1 << 20, 4);
-            // initial-AB: B solo then admitted (its prompt + the first token parked when A's request came), A
-            // admitted directly, then alone: solo again from its slot (A's prompt-read state parked first)
-            park(cache, B, 9, {4});
-            park(cache, A, 8, {4});
-            std::vector<size_t> chain_a = back({4});           // slot 1 gave back A's 10 tokens
-            // resident1-AB: B's request displaces A's solo state; B's slot gives back 10; B admitted with the turn
-            // checkpoint; A's request restores A's solo state from RAM and is admitted beside B
-            park(cache, A, 12, chain_a);
-            std::vector<size_t> chain_b = back({4});
-            chain_b.push_back(12);
-            // (a request takes its parked conversation before it parks the one it displaces)
-            check(restore(cache, A, 14) == 12, "A's second turn resumes from its parked solo state");
-            park(cache, B, 15, chain_b);
-            chain_a.push_back(12);
-            // both decode: slot 0 holds B's 17, slot 1 holds A's 17
-            // initial-CD: C's request displaces A's main state; D admitted into slot 0 (B's reply), C into slot 1
-            park(cache, A, 14, chain_a);
-            slot_park(cache, B, 17, {12});
-            park(cache, D, 9, {4});
-            slot_park(cache, A, 17, {12});
-            park(cache, C, 8, {4});                              // C alone: solo again from its slot
-            std::vector<size_t> chain_c = back({4});
-            // resident1-CD: C continues from the main session (no park), D's request displaces it (slot 1 held C's
-            // own earlier state: covered, no slot park), D's slot gives back 10 (covered as well)
-            chain_c.push_back(12);
-            park(cache, C, 15, chain_c);
-            std::vector<size_t> chain_d = back({4});
-            chain_d.push_back(12);
-            // both decode: slot 0 holds D's 17, slot 1 holds C's 17
-            // exchange1-AB: A's request takes A's parked state, displaces D's main state, is admitted into slot 1
-            // (C's reply); B's request displaces A's state
-            const int64_t a_found = restore(cache, A, 21);
-            park(cache, D, 14, chain_d);
-            slot_park(cache, C, 17, {12});
-            park(cache, A, 22, {12, 20});
-            const int64_t b_found = restore(cache, B, 21);
-            return std::pair<int64_t, int64_t>(a_found, b_found);
-        };
-        const auto baseline = replay(false, false);
-        check(baseline.first == 14 && baseline.second == 0, "baseline: A returns to its prompt-read state, B to nothing (as measured)");
-        const auto parks_only = replay(true, false);
-        check(parks_only.first == 17 && parks_only.second == 0, "slot parks alone: A whole, B's copy evicted by a stale initial image");
-        const auto both = replay(true, true);
-        check(both.first == 17 && both.second == 17, "slot parks + checkpoints back: both return whole");
-    }
-    {
-        // what is NOT superseded: another conversation sharing only the root, an entry without checkpoints, the
-        // other steering mode, a branch whose deepest checkpoint the new chain does not hold
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        ConversationCache cache(1 << 20, 8);
-        SavedConversation other = image({1, 2, 3, 4, 50, 51, 52});
-        other.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 50, 51})};
-        cache.put(std::move(other));
-        cache.put(image({1, 2, 3, 4, 7, 7}));                    // no checkpoints
-        SavedConversation steered = image({1, 2, 3, 4, 60, 61}, false);
-        steered.checkpoints = {cp({1, 2, 3, 4, 60})};
-        cache.put(std::move(steered));
-        SavedConversation branch = image({1, 2, 3, 4, 60, 70, 71});
-        branch.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60, 70})};
-        cache.put(std::move(branch));
-        SavedConversation incoming = image({1, 2, 3, 4, 60, 80, 81});
-        incoming.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60})};
-        check(cache.put(std::move(incoming)), "park a conversation sharing roots with all of them");
-        check(cache.size() == 5 && cache.superseded() == 0, "none of them is superseded");
-        SavedConversation same_state = image({1, 2, 3, 4, 60, 70});   // live equal to the branch's deepest point
-        same_state.checkpoints = {cp({1, 2, 3, 4})};
-        check(cache.put(std::move(same_state)) && cache.superseded() == 1 && cache.size() == 5,
-              "the live state equal to an entry's deepest checkpoint supersedes it");
-        SavedConversation huge = image({1, 2, 3, 4, 60, 80});
-        huge.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60})};
-        huge.live.gdn.resize(2 << 20);
-        check(!cache.put(std::move(huge)) && cache.size() == 5 && cache.superseded() == 1,
-              "an oversized put drops nothing");
-    }
-    {
-        // --conversation-cache-park-gain N: parked_prefix_tokens reports what a park now would supersede, so a
-        // conversation that advanced fewer than N tokens since that copy keeps it instead of writing the whole
-        // snapshot again for the next turn to drop.  It must name exactly the entries drop_superseded() would remove.
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        ConversationCache cache(1 << 20, 8);
-        check(cache.parked_prefix_tokens({1, 2, 3}, {}, {}, true) == 0, "an empty cache supersedes nothing");
-
-        const std::vector<int32_t> live_ids = {1, 2, 3, 4, 60, 70};
-        const std::vector<ConversationCheckpoint> chain = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60})};
-        SavedConversation same = image({1, 2, 3, 4, 60, 70});
-        same.checkpoints = chain;
-        check(cache.put(std::move(same)), "park a conversation with a checkpoint chain");
-        check(cache.parked_prefix_tokens(live_ids, {}, chain, true) == 5,
-              "the entry the outgoing chain supersedes is reported by its deepest checkpoint");
-
-        const std::vector<ConversationCheckpoint> other_chain = {cp({1, 2, 3})};
-        check(cache.parked_prefix_tokens({1, 2, 3, 40, 50}, {}, other_chain, true) == 0,
-              "a conversation sharing only the root supersedes nothing");
-        check(cache.parked_prefix_tokens(live_ids, {}, chain, false) == 0,
-              "the other steering mode is a different entry");
-        check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
-              "an appended tail keeps the reported depth at the parked one");
-        SavedConversation no_cp = image({1, 2, 3, 9});
-        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0,
-              "an entry without checkpoints is never reported");
-    }
-    {
-        // borrowing: a NEW conversation that starts with a checkpoint inside a parked one (a sibling subagent with
-        // the same system prompt and tools) restores from it and leaves it parked; the same conversation going on
-        // (its live state, or its deepest checkpoint after the client re-rendered the last reply) is still taken
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        SavedConversation a = image({});
-        a.live.ids = {1, 2, 3, 4, 10, 11, 12, 13};
-        a.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10, 11})};
-        ConversationCache cache(1 << 20, 2);
-        check(cache.put(std::move(a)), "park subagent A");
-        const auto sib = cache.best(std::vector<int64_t>{1, 2, 3, 4, 20, 21}, {}, true);
-        check(sib.tokens == 4 && !sib.live && sib.serial != 0 && cache.borrows(sib), "a sibling on A's root borrows");
-        const auto again = cache.best(std::vector<int64_t>{1, 2, 3, 4, 10, 11, 30}, {}, true);
-        check(again.tokens == 6 && !again.live && !cache.borrows(again),
-              "A re-rendered at its deepest checkpoint is taken");
-        const auto cont = cache.best(std::vector<int64_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true);
-        check(cont.live && !cache.borrows(cont), "A going on is taken");
-        check(!cache.borrows(cache.best(std::vector<int64_t>{5, 6, 7}, {}, true)), "no match, nothing to borrow");
-        // while the outgoing conversations are parked, the guarded donor is neither evicted nor dropped
-        cache.guard(sib.serial);
-        check(cache.put(image({7, 7, 7})) && cache.put(image({8, 8, 8})), "two outgoing conversations park");
-        check(cache.find(sib.serial) != nullptr && cache.size() == 2 && cache.evictions() == 1 && !cache.guard_blocked(),
-              "the slot limit evicts the other entry, not the guarded donor");
-        check(cache.best(std::vector<int64_t>{7, 7, 7, 1}, {}, true).tokens == 0, "the other one went");
-        SavedConversation rewritten = image({1, 2, 3, 4, 10, 11, 40});   // holds A's deepest checkpoint: supersedes A
-        rewritten.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10, 11})};
-        check(cache.put(std::move(rewritten)) && cache.find(sib.serial) != nullptr && cache.superseded() == 0,
-              "a guarded donor is not dropped as superseded");
-        cache.unguard();
-        // identity survives index shifts: take an older entry, the donor's serial still finds it
-        const auto donor_index = cache.index_of(sib.serial);
-        check(donor_index != SIZE_MAX, "donor indexed by its serial");
-        check(cache.best(std::vector<int64_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true).serial == sib.serial,
-              "matches report the entry's serial");
-    }
-    {
-        // the outgoing conversation fits only in the guarded donor's room: make_room refuses before evicting anything
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        SavedConversation a = image({1, 2, 3, 4, 10, 11});
-        a.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})};
-        const size_t a_bytes = a.bytes();
-        const size_t out_bytes = image({9, 9, 9}).bytes();
-        ConversationCache tight(a_bytes + out_bytes - 1, 4);
-        check(tight.put(std::move(a)), "park the donor");
-        const auto m = tight.best(std::vector<int64_t>{1, 2, 3, 4, 50}, {}, true);
-        check(tight.borrows(m), "a sibling would borrow");
-        tight.guard(m.serial);
-        check(!tight.put(image({9, 9, 9})) && tight.guard_blocked(), "no room beside the guarded donor: refused");
-        check(tight.size() == 1 && tight.evictions() == 0, "nothing evicted by the refusal");
-        tight.unguard();
-        auto taken = tight.take(tight.index_of(m.serial));   // what the caller does then: take it, as before
-        check(taken.live.ids.size() == 6 && taken.checkpoints.size() == 2 && tight.size() == 0,
-              "the taken donor is whole");
-        ConversationCache one_slot(1 << 20, 1);
-        SavedConversation b = image({1, 2, 3, 4, 10, 11});
-        b.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})};
-        check(one_slot.put(std::move(b)), "park in a single slot");
-        const auto mb = one_slot.best(std::vector<int64_t>{1, 2, 3, 4, 50}, {}, true);
-        one_slot.guard(mb.serial);
-        check(!one_slot.put(image({9, 9, 9})) && one_slot.guard_blocked() && one_slot.size() == 1,
-              "one slot: the guarded donor blocks, nothing evicted");
-        one_slot.unguard();
-    }
-    {
-        // pin=N beside a borrow: the guarded donor and a conversation holding a pinned shared prefix both stay; the
-        // oldest other entry is the one evicted (the case midhatn tested on #1164)
-        auto cp = [](std::vector<int32_t> ids, bool pinned = false) {
-            ConversationCheckpoint c; c.ids = std::move(ids); c.pinned = pinned; return c;
-        };
-        SavedConversation doc = image({1, 2, 3, 4, 5, 6, 30, 31});
-        doc.checkpoints = {cp({1, 2, 3, 4, 5, 6}, true), cp({1, 2, 3, 4, 5, 6, 30})};
-        SavedConversation donor = image({1, 2, 10, 11, 12});
-        donor.checkpoints = {cp({1, 2}), cp({1, 2, 10, 11})};
-        ConversationCache cache(1 << 20, 3);
-        check(cache.put(std::move(doc)) && cache.put(std::move(donor)) && cache.put(image({7, 7, 7})),
-              "pinned document, donor and an ordinary conversation parked");
-        const auto m = cache.best(std::vector<int64_t>{1, 2, 40, 41}, {}, true);
-        check(cache.borrows(m), "a sibling on the donor's root borrows");
-        cache.guard(m.serial);
-        check(cache.put(image({8, 8, 8})) && !cache.guard_blocked() && cache.size() == 3 && cache.evictions() == 1,
-              "the outgoing conversation parks");
-        check(cache.find(m.serial) != nullptr &&
-              cache.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 9}, {}, true).tokens == 6 &&
-              cache.best(std::vector<int64_t>{7, 7, 7, 1}, {}, true).tokens == 0,
-              "only the ordinary entry was evicted: the donor and the pinned document stay");
-        check(cache.put(image({9, 9, 9})) && cache.size() == 3 && cache.evictions() == 2 &&
-              cache.find(m.serial) != nullptr && cache.best(std::vector<int64_t>{8, 8, 8, 1}, {}, true).tokens == 0,
-              "the next outgoing one evicts the previous outgoing one, still not the donor or the document");
-        cache.unguard();
-        ConversationCache two(1 << 20, 2);
-        SavedConversation doc2 = image({1, 2, 3, 4, 5, 6, 30});
-        doc2.checkpoints = {cp({1, 2, 3, 4, 5, 6}, true)};
-        SavedConversation donor2 = image({1, 2, 10, 11, 12});
-        donor2.checkpoints = {cp({1, 2}), cp({1, 2, 10, 11})};
-        check(two.put(std::move(doc2)) && two.put(std::move(donor2)), "pinned document and donor fill two slots");
-        const auto m2 = two.best(std::vector<int64_t>{1, 2, 40}, {}, true);
-        two.guard(m2.serial);
-        check(!two.put(image({9, 9, 9})) && two.guard_blocked() && two.size() == 2 && two.evictions() == 0,
-              "no slot beside the donor and the pinned document: refused before evicting anything");
-        two.unguard();
-        // a match that reaches the pinned prefix is taken, not borrowed: one conversation keeps holding the pin
-        const auto on_pin = two.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 77}, {}, true);
-        check(on_pin.tokens == 6 && !on_pin.live && !two.borrows(on_pin), "a pinned prefix is taken, not borrowed");
-        ConversationCache three(1 << 20, 3);
-        SavedConversation doc3 = image({1, 2, 3, 4, 5, 6, 30, 31, 32});
-        doc3.checkpoints = {cp({1, 2, 3, 4, 5, 6}, true), cp({1, 2, 3, 4, 5, 6, 30}), cp({1, 2, 3, 4, 5, 6, 30, 31})};
-        check(three.put(std::move(doc3)), "a conversation past its pinned prefix is parked");
-        const auto past_pin = three.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 30, 99}, {}, true);
-        check(past_pin.tokens == 7 && !three.borrows(past_pin),
-              "a match past the pinned prefix (the copy would carry the pin) is taken, not borrowed");
-    }
-    {
-        ConversationCache disabled(0,4), no_slots(1024,0);
-        check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
-        check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
-        check(disabled.best(a,{},true).tokens == 0, "disabled cache has no matches");
-    }
-    {
-        // --conversation-cache-min-tokens: a conversation shorter than the minimum is not worth one of the slots.
+        // --conversation-cache-min-tokens: a conversation shorter than the minimum is not worth a spill file.
         // Parking is a switch-time decision, so without this a client's short side requests park themselves and,
-        // once the cache is full, evict the long conversation they were interleaved with (oldest first).
-        ConversationCache any(1024, 4, 0), floor(1024, 4, 12288);
+        // once the spill directory is full, evict the long conversation they were interleaved with (oldest park first).
+        ConversationCache any(true, 0, 0, 0), floor(true, 0, 0, 12288);
         check(any.enabled() && floor.enabled(), "the minimum does not disable the cache");
         check(any.wants(0) && any.wants(1) && any.wants(1 << 20), "0 parks every length, as before the flag");
         check(!floor.wants(0) && !floor.wants(1) && !floor.wants(12287), "below the minimum is not parked");
         check(floor.wants(12288) && floor.wants(12289), "the minimum itself and above are parked");
         // the CLI rejects a negative, but the predicate must not invert for one that reaches it another way
-        ConversationCache negative(1024, 4, -1);
+        ConversationCache negative(true, 0, 0, -1);
         check(negative.wants(0) && negative.wants(1), "a negative minimum parks everything, like 0");
         // wants() answers for the length alone; the gate is enabled() && wants(), so a disabled cache parks
         // nothing whatever the length - keep the two independent rather than folding one into the other
-        ConversationCache disabled_min(0, 4, 12288);
+        ConversationCache disabled_min(false, 0, 0, 12288);
         check(!disabled_min.enabled() && disabled_min.wants(1 << 20), "a disabled cache still answers for length");
     }
     {
@@ -611,305 +215,540 @@ int main() {
         auto none = conversation_checkpoints_split({}, 3);
         check(conversation_checkpoints_merge(std::move(none), back) && back.empty(), "no checkpoints: nothing to do");
     }
-    {
-        // #1503, the cross-conversation leak: the retained K/V of a restored conversation must never be reused to
-        // park ANOTHER conversation the main session later holds (a batch slot gave its conversation back)
-        auto kv = [](size_t n) {
-            std::vector<ConversationKv> v(2);
-            for (auto& l : v) l.k.resize(n, 1);
-            return v;
-        };
-        ConversationCache cache(1 << 20, 4);
-        const std::vector<int32_t> a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-        std::vector<std::vector<ConversationKv>> st;
-        st.push_back(kv(100));
-        cache.retain(kv(500), 16, std::move(st), a);
-        std::vector<int32_t> b(16, 99);
-        auto other = cache.take_reuse_for(b);
-        check(other.kv.empty() && other.stages.empty() && other.unchanged_tokens == 0,
-              "another conversation never gets the retained K/V");
-        check(cache.retained_bytes() == 0, "the retained K/V is dropped once refused");
-        cache.retain(kv(500), 16, {}, a);
-        check(cache.retained_tokens() == 16, "the retained extent is reported");
-        std::vector<int32_t> cont(a.begin(), a.begin() + 10);
-        cont.push_back(42);
-        cont.push_back(43);
-        auto partly = cache.take_reuse_for(cont);
-        check(partly.unchanged_tokens == 10 && !partly.kv.empty(), "a conversation that diverges reuses only the shared prefix");
-        std::vector<std::vector<ConversationKv>> st2;
-        st2.push_back(kv(100));
-        cache.retain(kv(500), 16, std::move(st2), a);
-        cache.limit_reuse(9);
-        auto same = cache.take_reuse_for(a);
-        check(same.unchanged_tokens == 9 && same.stages.size() == 1 && same.stages[0].unchanged_tokens == 9,
-              "the same conversation keeps the first rewrite's limit, on every stage");
-        cache.retain(kv(500), 16);
-        check(cache.take_reuse_for(a).kv.empty(), "retained K/V of unknown identity is never reused");
 
-        // the sequence of the report: P restored (retained), a slot hands Q to the main session, Q is parked.  Q shares
-        // only the system prompt with P (4 tokens): with the slot's drop, nothing is reused; without it (the ids check
-        // alone), at most the shared system prompt
-        const std::vector<int32_t> p = {7, 7, 7, 7, 100, 101, 102, 103, 104, 105};
-        const std::vector<int32_t> q = {7, 7, 7, 7, 200, 201, 202, 203, 204, 205, 206, 207};
-        std::vector<std::vector<ConversationKv>> stp;
-        stp.push_back(kv(100));
-        cache.retain(kv(500), 10, std::move(stp), p);
-        (void) cache.take_reuse();   // copy_from_slot
-        check(cache.take_reuse_for(q).kv.empty(), "a slot that gave its conversation back drops the retained K/V");
-        std::vector<std::vector<ConversationKv>> stp2;
-        stp2.push_back(kv(100));
-        cache.retain(kv(500), 10, std::move(stp2), p);
-        auto sys_only = cache.take_reuse_for(q);
-        check(sys_only.unchanged_tokens == 4 && sys_only.stages.size() == 1 && sys_only.stages[0].unchanged_tokens == 4,
-              "without the drop, only the shared system prompt is reused, on every stage");
-        check(cache.retained_bytes() == 0, "taken once");
-        // a conversation that is a strict extension of the retained one keeps the whole extent
-        cache.retain(kv(500), 10, {}, p);
-        std::vector<int32_t> p_more = p;
-        p_more.push_back(300);
-        check(cache.take_reuse_for(p_more).unchanged_tokens == 10, "the conversation's own continuation reuses all of it");
-    }
-    {
-        // the later stages' retained K/V, kept with the first stage's and limited together
-        auto kv = [](size_t n) {
-            std::vector<ConversationKv> v(2);
-            for (auto& l : v) l.k.resize(n, 1);
-            return v;
-        };
-        ConversationCache cache(1 << 20, 4);
-        std::vector<std::vector<ConversationKv>> stage_kv;
-        stage_kv.push_back(kv(1000));
-        stage_kv.push_back(kv(2000));
-        cache.retain(kv(500), 40, std::move(stage_kv));
-        check(cache.retained_bytes() >= 2 * (500 + 1000 + 2000), "retained bytes count every stage");
-        cache.limit_reuse(30);
-        auto r = cache.take_reuse();
-        check(r.kv.size() == 2 && r.stages.size() == 2 && r.unchanged_tokens == 30 &&
-              r.stages[0].unchanged_tokens == 30 && r.stages[1].unchanged_tokens == 30 &&
-              r.stages[1].captured_tokens == 40, "every stage's reuse is limited to the first rewrite");
-        check(cache.retained_bytes() == 0, "taken once");
-        std::vector<std::vector<ConversationKv>> big;
-        big.push_back(kv(1 << 20));
-        cache.retain(kv(500), 40, std::move(big));
-        check(cache.retained_bytes() == 0, "a stage's K/V over the budget drops the whole reuse");
-        std::vector<std::vector<ConversationKv>> one;
-        one.push_back(kv(100));
-        cache.retain(kv(500), 40, std::move(one));
-        cache.limit_reuse(0);
-        check(cache.retained_bytes() == 0, "a rewrite from the start drops every stage's reuse");
-        cache.retain(kv(500), 40);
-        r = cache.take_reuse();
-        check(r.kv.size() == 2 && r.stages.empty(), "no layer split: no stage reuse, as before");
-    }
-    {   // pin=N: a parked conversation that holds a pinned shared prefix is not the one evicted
-        const size_t one = image({1,2,3}).bytes();
-        auto pinned = image({1,2,3});
-        pinned.checkpoints.push_back(ConversationCheckpoint{});
-        pinned.checkpoints.back().ids = {1,2};
-        pinned.checkpoints.back().pinned = true;
-        pinned.checkpoints.back().gdn.resize(64, 1);
-        const size_t pinned_bytes = pinned.bytes();
-        ConversationCache big(pinned_bytes + one * 2 + 64, 3);
-        check(pinned.pinned() && !image({1,2,3}).pinned(), "a conversation is pinned when one of its checkpoints is");
-        check(big.put(std::move(pinned)), "the pinned conversation is parked first (the oldest)");
-        check(big.put(image({7,8,9})) && big.put(image({4,5,6})) && big.size() == 3, "two more fill the slots");
-        check(big.put(image({10,11,12})) && big.size() == 3 && big.evictions() == 1,
-              "a fourth evicts the oldest unpinned one");
-        check(big.best(std::vector<int32_t>{1,2,9,9}, {}, true).tokens == 2, "the pinned prefix is still found");
-        ConversationCache tiny(pinned_bytes + 8, 2);
-        auto p2 = image({1,2,3});
-        p2.checkpoints.push_back(ConversationCheckpoint{});
-        p2.checkpoints.back().ids = {1,2};
-        p2.checkpoints.back().pinned = true;
-        p2.checkpoints.back().gdn.resize(64, 1);
-        check(tiny.put(std::move(p2)), "a pinned one fits an empty cache");
-        check(!tiny.put(image({7,8,9})) && tiny.size() == 1, "nothing else fits beside it: parking is refused, the pin stays");
-    }
-    {
-        // #4420: a batch slot's chain holds one checkpoint (its admission's): parking it must not drop (#342) the main session's copy of the
-        // same conversation that also holds the root a sibling borrows from (an agent's system prompt and tools) - supersedes_richer()
-        // names that case, so the slot is not parked
-        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
-        SavedConversation main_copy = image({1, 2, 3, 4, 10, 11, 12});
-        main_copy.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10, 11})};
-        ConversationCache cache(1 << 20, 4);
-        check(cache.put(std::move(main_copy)), "park the main session's copy with its root and turn checkpoints");
-        const std::vector<int32_t> slot_ids{1, 2, 3, 4, 10, 11, 12, 20, 21};          // the slot decoded the reply
-        const std::vector<ConversationCheckpoint> slot_chain{cp({1, 2, 3, 4, 10, 11})};   // the admission's only one
-        check(cache.supersedes_richer(slot_ids, {}, slot_chain, true), "the slot's park would drop the root checkpoint");
-        const std::vector<ConversationCheckpoint> full_chain{cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10, 11})};
-        check(!cache.supersedes_richer(slot_ids, {}, full_chain, true), "a chain that holds both loses nothing");
-        check(!cache.supersedes_richer(slot_ids, {}, slot_chain, false), "steering mode is isolated");
-        check(!cache.supersedes_richer(std::vector<int32_t>{1, 2, 3, 4, 30, 31}, {},
-                                       std::vector<ConversationCheckpoint>{cp({1, 2, 3, 4, 30})}, true),
-              "another conversation on the same root supersedes nothing");
-        check(cache.size() == 1 && cache.superseded() == 0, "the predicate changes nothing");
-        const auto sib = cache.best(std::vector<int64_t>{1, 2, 3, 4, 40}, {}, true);
-        check(sib.tokens == 4 && cache.borrows(sib), "a sibling still borrows the root");
-        // what drop_superseded does with the slot's chain (the park this rule prevents): the root goes
-        check(cache.drop_superseded(slot_ids, {}, slot_chain, true) == 1 && cache.size() == 0,
-              "the slot's chain supersedes the richer copy");
-    {   // spill-to-session-file: the eviction victim is serialized to disk (format v1) instead of dropped, the
-        // RAM manifest keeps (key hash, tokens, geometry, path), best() consults it, and a hit reads the file back
-        namespace fs = std::filesystem;
-        const fs::path dir = fs::temp_directory_path() / "strata_conv_cache_spill_test";
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "strata_conv_cache_disk_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::vector<fs::path> spill_files;   // what park() has written so far
+    bool fail_write = false;             // injected write failure
+    bool refuse_read = false;            // injected RAM-admission refusal on read
+    bool swap_image = false;             // injected: the read returns a state the manifest never recorded
+    const SessionFileIdentity file_id{11, 22};
+    ConversationCache::SpillHooks hooks;
+    hooks.dir = dir.string();
+    hooks.write = [&](const SavedConversation& im, const std::string& path, std::string& e) {
+        if (fail_write) { e = "injected write failure"; return false; }
+        size_t bytes = 0;
+        const bool ok = session_file_write(path, im, file_id, bytes, e, {}, nullptr);
+        if (ok) spill_files.push_back(path);
+        return ok;
+    };
+    hooks.read = [&](const std::string& path, SavedConversation& out, std::string& e, bool& admission_refused) {
+        admission_refused = false;
+        if (refuse_read) {
+            admission_refused = true;
+            e = "injected RAM admission refusal";
+            return false;
+        }
+        if (swap_image) {
+            SavedConversation other = image({9, 9, 9});
+            other.live.gdn.resize(64, 8);
+            out = std::move(other);
+            return true;
+        }
+        size_t bytes = 0;
+        return session_file_read(path, file_id, out, bytes, e, {}, nullptr);
+    };
+    hooks.remove = [](const std::string& path) { std::error_code ec; return fs::remove(path, ec); };
+    hooks.reap = [&](const std::vector<std::string>& keep, size_t& dir_bytes) {
+        size_t removed = 0;
+        dir_bytes = 0;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            if (!e.is_regular_file()) continue;
+            const std::string name = e.path().filename().string();
+            if (name.rfind("spill-", 0) != 0 || name.size() <= 4 || name.compare(name.size() - 4, 4, ".bin") != 0)
+                continue;
+            bool kept = false;
+            for (const auto& k : keep) if (k == e.path().string()) { kept = true; break; }
+            if (kept) dir_bytes += (size_t) e.file_size();
+            else if (fs::remove(e.path())) ++removed;
+        }
+        return removed;
+    };
+    const auto on_disk = [&] {
+        size_t n = 0;
+        for (const auto& e : fs::directory_iterator(dir))
+            if (e.is_regular_file() && e.path().filename().string()[0] != '.') ++n;
+        return n;
+    };
+    const auto dot_files = [&] {
+        size_t n = 0;
+        for (const auto& e : fs::directory_iterator(dir))
+            if (e.is_regular_file() && e.path().filename().string()[0] == '.') ++n;
+        return n;
+    };
+    const auto fresh = [&]() {
         fs::remove_all(dir);
         fs::create_directories(dir);
-        double clock_now = 100.0;
-        ConversationCache::SpillHooks hooks;
-        hooks.dir = dir.string();
-        hooks.write = [](const SavedConversation& im, const std::string& path, std::string& e) {
-            const SessionFileIdentity id{11, 22};
-            size_t bytes = 0;
-            return session_file_write(path, im, id, bytes, e, {}, nullptr);
-        };
-        hooks.read = [](const std::string& path, SavedConversation& out, std::string& e) {
-            const SessionFileIdentity id{11, 22};
-            size_t bytes = 0;
-            return session_file_read(path, id, out, bytes, e, {}, nullptr);
-        };
-        hooks.remove = [](const std::string& path) { std::error_code ec; fs::remove(path, ec); return !ec; };
-        hooks.admit_write = [](size_t) { return true; };
-        const auto hooked = [&]() {
-            ConversationCache c(1 << 20, 2);
-            c.set_spill_hooks(hooks);
-            c.set_spill_clock([&] { return clock_now; });
-            c.set_spill_cooldown(120.0);
-            return c;
-        };
+        spill_files.clear();
+        ConversationCache c(true, 1 << 20);
+        c.set_spill_hooks(hooks);
+        return c;
+    };
 
-        {   // budget-driven eviction spills the oldest entry; a manifest hit reads it back whole
-            auto c = hooked();
-            SavedConversation big = image({1, 2, 3});
-            ConversationCheckpoint cp;
-            cp.ids = {1, 2};
-            cp.gdn.resize(64, 3);
-            big.checkpoints.push_back(cp);
-            big.kv.emplace_back();
-            big.kv.back().k.resize(512);
-            const size_t one = big.bytes();
-            const size_t two = image({9, 8, 7}).bytes();
-            ConversationCache small(one + two, 8);   // exactly big + one small entry
-            small.set_spill_hooks(hooks);
-            small.set_spill_clock([&] { return clock_now; });
-            small.set_spill_cooldown(0.0);   // the hysteresis has its own block
-            check(small.put(std::move(big)) && small.put(image({9, 8, 7})), "two entries fill the budget");
-            check(small.spilled_entries() == 0, "nothing spilled yet");
-            check(small.put(image({5, 6, 7})), "a third parks by spilling the oldest");
-            check(small.evictions() == 1 && small.spills() == 1 && small.failed_spills() == 0,
-                  "the budget eviction became a spill, not a drop");
-            check(small.spilled_entries() == 1 && small.spilled_bytes() >= one, "the manifest holds the spilled entry");
-            check(small.bytes() == two * 2 && small.size() == 2, "the victim's RAM is freed and accounted");
-            const std::vector<int64_t> prompt{1, 2, 3, 4};
-            auto m = small.best(prompt, {}, true);
-            check(m.spilled && m.tokens == 3 && !m.live, "best() finds the spilled entry through the manifest");
-            check(small.best(std::vector<int64_t>{9, 8, 7, 5}, {}, true).spilled == false &&
-                  small.best(std::vector<int64_t>{9, 8, 7, 5}, {}, true).tokens == 3,
-                  "the RAM entry still wins; the non-matching prompt misses the manifest");
-            check(small.best(prompt, {}, false).tokens == 0, "steering mode isolates the manifest too");
-            SavedConversation back;
-            check(small.restore_spilled(m.index, back) && back.live.ids == std::vector<int32_t>({1, 2, 3}) &&
-                  back.checkpoints.size() == 1 && back.checkpoints[0].ids == std::vector<int32_t>({1, 2}) &&
-                  back.checkpoints[0].gdn.size() == 64 && back.kv.size() == 1 && back.kv[0].k.size() == 512,
-                  "the spilled entry reads back whole, checkpoint chain and K/V included");
-            check(small.spilled_entries() == 0 && small.spilled_restores() == 1, "the manifest entry goes on restore");
-            check(small.best(prompt, {}, true).tokens == 0, "the restored entry is the caller's active state now");
+    {   // park-on-displacement: park writes one session file and keeps only the manifest; consecutive best()
+        // calls on an active conversation write nothing and read nothing (zero cache IO while active)
+        auto c = fresh();
+        SavedConversation big = image({1, 2, 3});
+        ConversationCheckpoint cp;
+        cp.ids = {1, 2};
+        cp.gdn.resize(64, 3);
+        big.checkpoints.push_back(cp);
+        big.kv.emplace_back();
+        big.kv.back().k.resize(512);
+        check(c.park(std::move(big)), "the displaced conversation parks to disk");
+        check(c.parks() == 1 && c.failed_parks() == 0 && c.spilled_entries() == 1, "one park, one manifest record");
+        check(c.spilled_bytes() >= 512 + 64, "the manifest accounts the file's payload");
+        check(on_disk() == 1 && c.bytes() == 0, "the state lives only on disk: no RAM entry, no reuse held");
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        for (int turn = 0; turn < 5; ++turn) {
+            auto m = c.best(prompt, {}, true);
+            check(m.spilled && m.tokens == 3, "the manifest matches the active conversation");
         }
-        {   // hysteresis: the entry just hit and re-parked is never spilled inside the cooldown; later it is
-            ConversationCache c(1 << 20, 1);
-            c.set_spill_hooks(hooks);
-            c.set_spill_clock([&] { return clock_now; });
-            c.set_spill_cooldown(120.0);
-            check(c.put(image({1, 2, 3})), "A parked");
-            auto ra = c.take(c.best(a, {}, true).index);   // A is the active conversation
-            clock_now += 1.0;
-            check(c.put(std::move(ra)), "A parks again right after its turn");
-            check(!c.put(image({4, 5, 6})), "inside the cooldown the fresh hit is not spilled: the park is refused");
-            check(c.spills() == 0 && c.evictions() == 0 && c.failed_spills() == 0, "no thrash spill happened");
-            clock_now += 200.0;
-            check(c.put(image({4, 5, 6})), "past the cooldown the stale entry spills");
-            check(c.spills() == 1 && c.evictions() == 1, "the eviction after the cooldown wrote a file");
-        }
-        {   // fail-open: a failed write falls back to the current behaviour (drop), parking still succeeds
-            auto c = hooked();
-            c.set_spill_cooldown(0.0);
-            c.set_spill_hooks([&] {
-                ConversationCache::SpillHooks h2 = hooks;
-                h2.write = [](const SavedConversation&, const std::string&, std::string& e) {
-                    e = "injected failure";
-                    return false;
-                };
-                return h2;
-            }());
-            c.set_spill_clock([&] { return clock_now; });
-            const size_t one = image({1, 2, 3}).bytes();
-            check(c.put(image({1, 2, 3})) && c.put(image({7, 8, 9})), "two entries parked");
-            check(c.put(image({4, 5, 6})) && c.evictions() == 1 && c.failed_spills() == 1 && c.spills() == 0,
-                  "a failed spill still evicts (fail-open drop) and counts the failure");
-            check(!c.last_spill_error().empty(), "the spill error is reported");
-            check(c.spilled_entries() == 0, "a failed spill leaves no manifest entry");
-        }
-        {   // the RAM safety hook: a refused admission does not write to disk (the victim is dropped instead)
-            auto c = hooked();
-            c.set_spill_cooldown(0.0);
-            c.set_spill_hooks([&] {
-                ConversationCache::SpillHooks h2 = hooks;
-                h2.admit_write = [](size_t) { return false; };
-                return h2;
-            }());
-            c.set_spill_clock([&] { return clock_now; });
-            check(c.put(image({1, 2, 3})) && c.put(image({7, 8, 9})), "two entries parked");
-            check(c.put(image({4, 5, 6})) && c.evictions() == 1 && c.failed_spills() == 1 && c.spills() == 0,
-                  "a refused admission falls back to the drop");
-        }
-        {   // spill_one: the gate-refusal path frees exactly one eligible entry per call; pins and fresh entries stay
-            auto c = hooked();
-            check(c.put(image({1, 2, 3})), "A parked");
-            clock_now += 200.0;
-            check(c.put(image({7, 8, 9})), "B parked fresh");
-            check(c.spill_one(), "spill_one spills the oldest eligible entry");
-            check(c.spills() == 1 && c.evictions() == 0 && c.size() == 1 && c.spilled_entries() == 1,
-                  "spill_one frees RAM without counting an eviction");
-            check(!c.spill_one(), "the fresh entry is inside the cooldown: nothing more is spillable");
-            clock_now += 200.0;
-            check(c.spill_one(), "past the cooldown the last entry spills too");
-            check(c.size() == 0 && c.spilled_entries() == 2, "an emptied cache");
-        }
-        {   // a spilled file that no longer reads (corrupt, identity changed) is dropped, not a dead match
-            auto c = hooked();
-            check(c.put(image({1, 2, 3})) && c.put(image({7, 8, 9})), "two entries parked");
-            clock_now += 200.0;
-            check(c.put(image({4, 5, 6})) && c.spills() == 1, "the oldest spilled");
-            check(c.spilled_entries() == 1, "manifest holds one");
-            // corrupt every spill file the earlier blocks left behind (each cache numbers its own spill-1.bin, ...)
-            for (const auto& e : fs::directory_iterator(dir))
-                if (e.is_regular_file() && e.file_size() > 0) fs::resize_file(e.path(), 8);
-            SavedConversation back;
-            auto m = c.best(std::vector<int64_t>{1, 2, 3, 4}, {}, true);
-            check(m.spilled, "the manifest still matches the corrupt entry");
-            check(!c.restore_spilled(m.index, back), "the corrupt file refuses to read");
-            check(c.spilled_entries() == 0, "the unreadable entry is dropped from the manifest (fail-open)");
-        }
-        {   // superseded spilled copies leave the manifest when the same conversation parks a newer state
-            auto c = hooked();
-            SavedConversation big = image({1, 2, 3});
-            ConversationCheckpoint cp;
-            cp.ids = {1, 2};
-            big.checkpoints.push_back(cp);
-            const size_t one = big.bytes();
-            ConversationCache small(one + image({9, 8, 7}).bytes(), 8);
-            small.set_spill_hooks(hooks);
-            small.set_spill_clock([&] { return clock_now; });
-            small.set_spill_cooldown(120.0);
-            check(small.put(std::move(big)) && small.put(image({9, 8, 7})), "parked");
-            clock_now += 200.0;
-            check(small.put(image({5, 6, 7})) && small.spills() == 1, "the first copy spilled");
-            auto newer = image({1, 2, 3, 30, 31});   // the same conversation, one turn later (longer live state)
-            check(small.put(std::move(newer)) && small.spilled_entries() == 0, "the newer park supersedes the spilled copy");
-            auto bm = small.best(std::vector<int64_t>{1, 2, 3, 30, 31, 40}, {}, true);
-            check(bm.tokens == 5 && !bm.spilled, "the newer copy is in RAM and matches longer");
-        }
-        fs::remove_all(dir);
+        check(c.parks() == 1 && c.spilled_restores() == 0 && c.refused_restores() == 0,
+              "consecutive turns on the same conversation cause zero cache IO");
+        check(c.longest_tokens() == 3, "longest_tokens comes from the manifest");
     }
+    {   // the disk round trip is byte-exact: the K/V and the checkpoint chain read back whole
+        auto c = fresh();
+        SavedConversation big = image({1, 2, 3});
+        ConversationCheckpoint cp;
+        cp.ids = {1, 2};
+        cp.gdn.resize(64, 3);
+        cp.tails.resize(32, 4);
+        big.checkpoints.push_back(cp);
+        big.kv.emplace_back();
+        big.kv.back().k.resize(512, 9);
+        big.kv.back().v.resize(512, 8);
+        ConversationCache keeper(true);
+        keeper.set_spill_hooks(hooks);
+        check(keeper.park(std::move(big)), "parked");
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        auto m = keeper.best(prompt, {}, true);
+        SavedConversation back;
+        check(keeper.restore_spilled_exact(m.id, m.tokens, prompt, {}, back) &&
+              back.live.ids == std::vector<int32_t>({1, 2, 3}) &&
+              back.live.gdn.size() == 64 && back.live.gdn[0] == 7 &&
+              back.checkpoints.size() == 1 && back.checkpoints[0].ids == std::vector<int32_t>({1, 2}) &&
+              back.checkpoints[0].gdn.size() == 64 && back.checkpoints[0].gdn[10] == 3 &&
+              back.checkpoints[0].tails.size() == 32 && back.checkpoints[0].tails[5] == 4 &&
+              back.kv.size() == 1 && back.kv[0].k.size() == 512 && back.kv[0].v.size() == 512,
+              "the parked state reads back byte-exact: live, checkpoint chain and K/V included");
+        check(keeper.spilled_entries() == 0 && keeper.spilled_restores() == 1, "the manifest record goes on restore");
+        check(on_disk() == 0, "the restore deletes the file it consumed (no disk leak)");
+        check(keeper.best(prompt, {}, true).tokens == 0, "the restored state is the caller's active state now");
+    }
+    {   // restore through a checkpoint mark (a rewind's resume point) keeps the chain and the K/V consistent
+        auto c = fresh();
+        SavedConversation big = image({1, 2, 3});
+        ConversationCheckpoint cp;
+        cp.ids = {1, 2};
+        cp.gdn.resize(64, 5);
+        big.checkpoints.push_back(cp);
+        big.kv.emplace_back();
+        big.kv.back().k.resize(256, 2);
+        check(c.park(std::move(big)), "parked");
+        const std::vector<int64_t> edited{1, 2, 9, 4};   // the suffix the client rewrote
+        const std::vector<int64_t> empty;
+        auto m = c.best(edited, {}, true);
+        check(m.spilled && m.tokens == 2, "the checkpoint boundary matches the edited prompt");
+        check(c.best(std::vector<int64_t>{1, 2}, {}, true).tokens == 0, "equal-length mark cannot consume the last token");
+        check(c.best(std::vector<int64_t>{1}, {}, true).tokens == 0 && c.best(empty, {}, true).tokens == 0,
+              "short and empty prompts cannot match");
+        SavedConversation back;
+        check(c.restore_spilled_exact(m.id, m.tokens, edited, {}, back) &&
+              back.checkpoints.size() == 1 && back.checkpoints[0].ids == std::vector<int32_t>({1, 2}) &&
+              back.kv[0].k.size() == 256, "the rewind restores from the checkpoint with its K/V");
+    }
+    {   // steering mode and images isolate the manifest, exactly as the RAM prefix match did
+        auto c = fresh();
+        SavedConversation s = image({1, 2, 3});
+        s.live.imgs = {{1, 123}};
+        s.checkpoints.push_back(ConversationCheckpoint{});
+        s.checkpoints.back().ids = {1, 2};
+        check(c.park(std::move(s)), "parked");
+        const std::vector<int64_t> a{1, 2, 3, 4};
+        check(c.best(a, {}, false).tokens == 0, "the other steering mode does not match");
+        check(c.best(a, {{1, 123}}, true).tokens == 3, "the same image can resume");
+        check(c.best(a, {{1, 124}}, true).tokens == 0, "different image pixels invalidate the same pad tokens");
+        check(c.best(a, {}, true).tokens == 2, "a missing later image still resumes from the checkpoint");
+        check(c.best(a, {{1, 123}, {2, 45}}, true).tokens == 0, "an additional image inside the prefix invalidates");
+        check(c.best(a, {{1, 123}, {3, 45}}, true).tokens == 3, "an image after the prefix does not invalidate");
+    }
+    {   // B-F3: the exact re-verification refuses a read whose bytes do not hold the recorded state
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "parked");
+        swap_image = true;   // the file now yields a state the manifest never recorded
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        auto m = c.best(prompt, {}, true);
+        check(m.spilled, "the manifest still matches");
+        SavedConversation back;
+        check(!c.restore_spilled_exact(m.id, m.tokens, prompt, {}, back), "the foreign state is refused");
+        check(c.spilled_entries() == 0 && on_disk() == 0 && c.refused_restores() == 0,
+              "a verification miss deletes the file and the record (fail-closed)");
+        check(!c.last_error().empty(), "the verification miss is reported");
+        swap_image = false;
+    }
+    {   // B-F2: a read the RAM admission refuses keeps the file and the record - refused is not corrupt
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "parked");
+        refuse_read = true;
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        auto m = c.best(prompt, {}, true);
+        SavedConversation back;
+        check(!c.restore_spilled_exact(m.id, m.tokens, prompt, {}, back), "the refused read does not restore");
+        check(c.refused_restores() == 1 && c.spilled_entries() == 1 && on_disk() == 1,
+              "the refused entry keeps its file and its manifest record");
+        refuse_read = false;
+        check(c.restore_spilled_exact(m.id, m.tokens, prompt, {}, back) &&
+              back.live.ids == std::vector<int32_t>({1, 2, 3}),
+              "once the admission allows it, the same record restores");
+    }
+    {   // a corrupt file, and a file under another identity, are deleted with their records
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "parked");
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        auto m = c.best(prompt, {}, true);
+        check(m.spilled, "the manifest matches");
+        fs::resize_file(spill_files.back(), 8);   // truncate the file: the payload hash fails
+        SavedConversation back;
+        check(!c.restore_spilled_exact(m.id, m.tokens, prompt, {}, back), "the corrupt file refuses to read");
+        check(c.spilled_entries() == 0 && on_disk() == 0, "the corrupt entry is deleted and dropped (fail-open)");
+        check(c.park(image({7, 8, 9})), "the cache keeps working after a dropped entry");
+        auto m2 = c.best(std::vector<int64_t>{7, 8, 9, 1}, {}, true);
+        check(m2.spilled && m2.tokens == 3, "the new entry matches");
+        // identity flip and unreadable files: the read refuses before any state is used, the entry is deleted
+        for (const auto& e : fs::directory_iterator(dir))
+            if (e.is_regular_file()) fs::resize_file(e.path(), 0);
+        SavedConversation back2;
+        check(!c.restore_spilled_exact(m2.id, m2.tokens, std::vector<int64_t>{7, 8, 9, 1}, {}, back2),
+              "an unreadable file refuses too");
+        check(c.spilled_entries() == 0 && on_disk() == 0, "the foreign entry is deleted and dropped");
+    }
+    {   // F1: a manifest record is addressed by its unique id, not by a capturable index - park_current's
+        // drop_superseded runs between best() and restore_spilled_exact and shifts the manifest's indices
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "A parked");
+        check(c.park(image({5, 6, 7})), "B parked");
+        check(c.park(image({9, 10, 11})), "C parked");
+        const std::vector<int64_t> c_prompt{9, 10, 11, 12};
+        const auto m = c.best(c_prompt, {}, true);   // captured before the park-time drop, like the engine does
+        SavedConversation newer = image({1, 2, 3, 30});   // A one turn later: its park supersedes A's copy
+        newer.checkpoints.push_back(ConversationCheckpoint{});
+        newer.checkpoints.back().ids = {1, 2, 3};
+        check(c.drop_superseded(newer.live.ids, newer.live.imgs, newer.checkpoints, true) == 1,
+              "the park-time drop removes the record in front of the target");
+        check(c.spilled_entries() == 2, "two records remain");
+        SavedConversation back;
+        check(c.restore_spilled_exact(m.id, m.tokens, c_prompt, {}, back) &&
+              back.live.ids == std::vector<int32_t>({9, 10, 11}),
+              "the restore finds its record by id after the drop shifted the indices");
+        // the same when the record the match pointed at is itself dropped: a clear failure, never a wrong file
+        const std::vector<int64_t> b_prompt{5, 6, 7, 8};
+        const auto m2 = c.best(b_prompt, {}, true);
+        SavedConversation newer_b = image({5, 6, 7, 70});
+        newer_b.checkpoints.push_back(ConversationCheckpoint{});
+        newer_b.checkpoints.back().ids = {5, 6, 7};
+        check(c.drop_superseded(newer_b.live.ids, newer_b.live.imgs, newer_b.checkpoints, true) == 1,
+              "the target record itself is dropped");
+        check(!c.restore_spilled_exact(m2.id, m2.tokens, b_prompt, {}, back) && !c.last_error().empty(),
+              "a dropped record fails with a reported reason, not silently");
+    }
+    {   // the rewind: the prompt is a strict prefix of the parked snapshot - the shared prefix is reused,
+        // mounted at the deepest checkpoint at or below the prompt boundary (no truncation of the file)
+        auto c = fresh();
+        SavedConversation big = image({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        for (int n : {4, 8}) {
+            ConversationCheckpoint cp;
+            cp.ids.assign(n, 0);
+            for (int i = 0; i < n; ++i) cp.ids[(size_t) i] = i + 1;
+            cp.gdn.resize(64, n);
+            big.checkpoints.push_back(std::move(cp));
+        }
+        check(c.park(std::move(big)), "the longer conversation parked");
+        const std::vector<int64_t> rewind{1, 2, 3, 4, 5, 6, 20};   // a strict prefix plus one new token
+        auto m = c.best(rewind, {}, true);
+        check(m.spilled && m.tokens == 4, "the checkpoint mark at or below the prompt boundary matches");
+        SavedConversation back;
+        int64_t mount = -1;
+        check(c.restore_spilled_exact(m.id, m.tokens, rewind, {}, back, &mount) &&
+              back.live.ids.size() == 10 && back.checkpoints.size() == 2,
+              "a snapshot longer than the prompt restores whole instead of being dropped");
+        check(mount == 4, "the rewind mounts at the deepest checkpoint at or below the prompt boundary");
+        check(c.spilled_entries() == 0 && on_disk() == 0, "the consumed rewind copy leaves no file");
+        // the prompt diverges past the checkpoint boundary: the checkpoint state (verified) mounts, the longer
+        // live state is not reusable - and none of that touches the fail-closed triage (a verification miss
+        // with the file's own bytes is covered by the injected-foreign-state test above)
+        SavedConversation other = image({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        for (int n : {4, 8}) {
+            ConversationCheckpoint cp;
+            cp.ids.assign(n, 0);
+            for (int i = 0; i < n; ++i) cp.ids[(size_t) i] = i + 1;
+            cp.gdn.resize(64, n);
+            other.checkpoints.push_back(std::move(cp));
+        }
+        check(c.park(std::move(other)), "parked again");
+        const std::vector<int64_t> diverged{1, 2, 3, 4, 9, 9};   // diverges past the 4-token checkpoint
+        auto m2 = c.best(diverged, {}, true);
+        check(m2.spilled && m2.tokens == 4, "the checkpoint boundary still matches past the divergence");
+        int64_t mount2 = -1;
+        check(c.restore_spilled_exact(m2.id, m2.tokens, diverged, {}, back, &mount2) && mount2 == 4 &&
+              back.checkpoints.size() == 2,
+              "the divergence mounts at the verified checkpoint below it");
+        // a snapshot shorter than the prompt keeps the ordinary mount (its whole live state)
+        SavedConversation short_conv = image({1, 2, 3});
+        check(c.park(std::move(short_conv)), "the shorter conversation parked");
+        const std::vector<int64_t> grown{1, 2, 3, 4};
+        auto m3 = c.best(grown, {}, true);
+        int64_t mount3 = -1;
+        check(c.restore_spilled_exact(m3.id, m3.tokens, grown, {}, back, &mount3) && mount3 == 3 &&
+              back.live.ids.size() == 3,
+              "a snapshot shorter than the prompt mounts at its live state, as before");
+    }
+    {   // the spill directory is reconciled against the manifest at park time: orphan files go, the
+        // manifest's files stay, and the directory's total bytes are observable (acceptance 9)
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "parked");
+        const fs::path orphan = dir / "spill-999.bin";
+        { std::FILE* f = std::fopen(orphan.string().c_str(), "wb"); std::fputs("orphan", f); std::fclose(f); }
+        check(c.park(image({4, 5, 6})), "the second park runs the reconciliation");
+        check(!fs::exists(orphan), "the orphan file is reaped");
+        check(on_disk() == 2, "only the manifest's files remain");
+        check(c.dir_bytes() > 0, "the directory's total bytes are observable");
+    }
+    {   // fail-open: a park write that fails drops the state (the same loss as before) and leaves nothing behind
+        auto c = fresh();
+        fail_write = true;
+        check(!c.park(image({1, 2, 3})), "a failed write does not park");
+        check(c.failed_parks() == 1 && c.parks() == 0 && c.spilled_entries() == 0,
+              "the failure is counted and leaves no record");
+        check(!c.last_error().empty(), "the park failure is reported");
+        check(on_disk() == 0 && dot_files() == 0, "no half-written file and no temporary orphan is left behind");
+        fail_write = false;
+        check(c.park(image({1, 2, 3})), "the cache keeps parking after a failure");
+        check(c.spilled_entries() == 1, "the next park lands");
+    }
+    {   // A-F1: a layer split's stage images do not park (format v1 does not carry them)
+        auto c = fresh();
+        SavedConversation split = image({1, 2, 3});
+        split.stage_images.push_back(SavedConversation{});
+        check(!c.park(std::move(split)), "stage images are refused");
+        check(c.failed_parks() == 1 && c.spilled_entries() == 0 && on_disk() == 0,
+              "the refusal drops the state and writes nothing");
+    }
+    {   // superseded spilled copies leave with their files when the same conversation parks a newer state
+        auto c = fresh();
+        SavedConversation old = image({1, 2, 3});
+        ConversationCheckpoint cp;
+        cp.ids = {1, 2};
+        old.checkpoints.push_back(cp);
+        check(c.park(std::move(old)), "the older copy parked");
+        check(c.park(image({7, 8, 9})), "another conversation parked");
+        check(on_disk() == 2 && c.spilled_entries() == 2, "two files on disk");
+        SavedConversation newer = image({1, 2, 3, 30, 31});   // the same conversation, one turn later
+        newer.checkpoints.push_back(ConversationCheckpoint{});
+        newer.checkpoints.back().ids = {1, 2, 3};
+        newer.checkpoints.push_back(ConversationCheckpoint{});
+        newer.checkpoints.back().ids = {1, 2};
+        check(c.drop_superseded(newer.live.ids, newer.live.imgs, newer.checkpoints, true) == 1 &&
+              c.spilled_entries() == 1 && on_disk() == 1,
+              "the newer park supersedes the older copy: file and record go together");
+        check(c.park(std::move(newer)), "the newer state parks (the engine drops the stale copy first)");
+        auto kept = c.best(std::vector<int64_t>{7, 8, 9, 1}, {}, true);
+        check(kept.spilled && kept.tokens == 3, "the unrelated conversation is kept");
+        auto bm = c.best(std::vector<int64_t>{1, 2, 3, 30, 31, 40}, {}, true);
+        check(bm.tokens == 5, "the newer copy matches through its own marks");
+    }
+    {   // a thinking conversation's successive versions supersede each other even when the deepest mark sits
+        // in the re-rendered tail: any mark the outgoing chain reproduces at its depth makes the record stale
+        auto c = fresh();
+        const auto version = [](int32_t tail) {
+            SavedConversation v = image({1, 2, 3, tail});   // the thinking tail is re-rendered every turn
+            ConversationCheckpoint cp;
+            cp.ids = {1, 2, 3};
+            v.checkpoints.push_back(cp);
+            return v;
+        };
+        size_t dropped_total = 0;
+        for (int32_t tail : {10, 20, 30, 40}) {
+            auto v = version(tail);
+            dropped_total += c.drop_superseded(v.live.ids, v.live.imgs, v.checkpoints, true);
+            check(c.park(std::move(v)), "the version parks");
+        }
+        check(dropped_total == 3 && c.spilled_entries() == 1 && c.superseded() == 3,
+              "the same conversation's older versions are dropped turn by turn, only the newest stays");
+        auto bm = c.best(std::vector<int64_t>{1, 2, 3, 40, 50}, {}, true);
+        check(bm.spilled && bm.tokens == 4, "the newest version still matches");
+    }
+    {   // a different conversation that only shares the system root, a cvec mismatch, and a record without
+        // marks are all kept: a key can only repeat on a non-empty shared prefix of the same conversation
+        auto c = fresh();
+        check(c.park(image({1, 2, 3})), "A parked");
+        check(c.park(image({7, 8, 9}, false)), "B parked with a different cvec");
+        SavedConversation markless = image({});
+        check(c.park(std::move(markless)), "a record without marks parked");
+        SavedConversation other = image({1, 2, 3, 99});
+        other.checkpoints.push_back(ConversationCheckpoint{});
+        other.checkpoints.back().ids = {1, 2, 3};
+        check(c.drop_superseded(other.live.ids, other.live.imgs, other.checkpoints, true) == 1,
+              "the matching conversation is dropped");
+        check(c.spilled_entries() == 2 && c.superseded() == 1,
+              "the cvec-mismatched record and the record without marks stay");
+    }
+    {   // a disabled cache parks nothing and matches nothing
+        ConversationCache off(false);
+        const std::vector<int64_t> off_prompt{1, 2, 3, 4};
+        check(!off.park(image({1, 2, 3})), "a disabled cache parks nothing");
+        check(off.best(off_prompt, {}, true).tokens == 0, "a disabled cache has no matches");
+    }
+    {   // the restart-survival patch: the manifest dumps at park time and the next process adopts it, so a
+        // returning prompt restores a conversation the previous run parked - the parked files never moved
+        auto c = fresh();
+        SavedConversation big = image({1, 2, 3});
+        ConversationCheckpoint cp;
+        cp.ids = {1, 2};
+        big.checkpoints.push_back(cp);
+        big.kv.emplace_back();
+        big.kv.back().k.resize(256, 5);
+        check(c.park(std::move(big)), "restart: the conversation parks");
+        check(c.park(image({7, 8, 9})), "restart: the second conversation parks");
+        const std::vector<uint8_t> blob = c.dump_manifest();
+        check(!blob.empty(), "restart: the manifest dumps");
+
+        std::vector<std::string> present;   // the files actually on disk, by name
+        for (const auto& de : fs::directory_iterator(dir))
+            present.push_back(de.path().filename().string());
+
+        ConversationCache next(true, 1 << 20);   // a new process: same directory, an empty manifest
+        next.set_spill_hooks(hooks);
+        std::string err;
+        check(next.adopt_manifest(blob, present, err) && err.empty(), "restart: the manifest adopts");
+        check(next.spilled_entries() == 2, "restart: both records survive");
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+        auto m = next.best(prompt, {}, true);
+        check(m.spilled && m.tokens == 3, "restart: the parked conversation matches after adoption");
+        SavedConversation out;
+        check(next.restore_spilled_exact(m.id, m.tokens, prompt, {}, out), "restart: it restores");
+        check(out.live.ids == std::vector<int32_t>({1, 2, 3}), "restart: the restored state is the parked one");
+        check(next.spilled_entries() == 1, "restart: the restored record was consumed (one left)");
+
+        // present filtering: a record whose file is not in the present list is dropped at adoption
+        std::vector<std::string> without_one = present;
+        without_one.pop_back();
+        ConversationCache filtered(true, 1 << 20);
+        filtered.set_spill_hooks(hooks);
+        check(filtered.adopt_manifest(blob, without_one, err) && filtered.spilled_entries() == 1,
+              "restart: a record whose file is absent is dropped at adoption");
+        check(filtered.spilled_bytes() > 0, "restart: the surviving record keeps its accounting");
+
+        // a new park after adoption continues the id sequence (no clash with the adopted files)
+        check(filtered.park(image({4, 4, 4})), "restart: a post-adoption park works");
+        size_t max_id = 0;
+        for (const auto& de : fs::directory_iterator(dir)) {
+            const std::string name = de.path().filename().string();
+            if (name.rfind("spill-", 0) == 0 && name.size() > 10) {
+                const size_t id = (size_t) std::stoull(name.substr(6, name.size() - 10));
+                if (id > max_id) max_id = id;
+            }
+        }
+        check(max_id >= 3, "restart: the id sequence continued past the adopted records");
+
+        // malformed blobs are refused and adopt nothing (fail-open)
+        auto bad = blob;
+        bad[3] ^= 0xff;
+        ConversationCache refused(true, 1 << 20);
+        refused.set_spill_hooks(hooks);
+        check(!refused.adopt_manifest(bad, present, err), "restart: a foreign magic is refused");
+        auto torn = blob;
+        torn.resize(12);
+        check(!refused.adopt_manifest(torn, present, err) && refused.spilled_entries() == 0,
+              "restart: a truncated manifest is refused and adopts nothing");
+        auto flipped = blob;
+        flipped[flipped.size() - 3] ^= 0x01;
+        check(!refused.adopt_manifest(flipped, present, err), "restart: a checksum mismatch is refused");
+    }
+    {   // R4-capacity A: the spill tier's directory-byte budget mirrors the segment tier's criterion 11 —
+        // refs==0 evicted, oldest park first, refs>0 never touched
+        auto probe = fresh();
+        check(probe.park(image({1, 2, 3})), "measure: one park sets the unit");
+        const size_t unit = probe.spilled_bytes();   // the budget is on the record-byte accounting, like the segment tier's
+        check(unit > 0, "one parked record's bytes are the budget unit");
+        { fs::remove_all(dir); fs::create_directories(dir); spill_files.clear(); }
+        ConversationCache c(true, 0, 3 * unit);   // a budget holding exactly three records
+        c.set_spill_hooks(hooks);
+        check(c.park(image({10, 11, 12})), "A parked");
+        check(c.park(image({20, 21, 22})), "B parked");
+        check(c.park(image({30, 31, 32})), "C parked");
+        check(c.park(image({40, 41, 42})), "D parked");
+        check(c.park(image({50, 51, 52})), "E parked");
+        // the five parks each reconciled the directory; the budget evicts at park time
+        check(c.spilled_entries() == 3, "the budget evicts until the directory fits (five parks leave three)");
+        check(c.evictions() == 2, "two evictions counted");
+        check(c.dir_bytes() > 0, "the directory's observable bytes stay reported");
+        // oldest-first: the survivors are the three newest records
+        const std::vector<int64_t> probe_prompt{50, 51, 52, 53};
+        check(c.best(probe_prompt, {}, true).spilled, "the newest record survived the eviction");
+        const std::vector<int64_t> oldest_prompt{10, 11, 12, 13};
+        check(c.best(oldest_prompt, {}, true).tokens == 0, "the oldest record was evicted");
+        check(on_disk() == 3, "an eviction deletes the file behind the record");
+        // refs>0 are never evicted: park three, pin the two oldest, then park a fourth under the budget —
+        // evict-then-admit must take the oldest UNPINNED (H), not the pinned pair
+        ConversationCache pinned(true, 0, 3 * unit);
+        pinned.set_spill_hooks(hooks);
+        check(pinned.park(image({60, 61, 62})), "F parked");
+        check(pinned.park(image({70, 71, 72})), "G parked");
+        check(pinned.park(image({80, 81, 82})), "H parked");
+        const auto mf = pinned.best(std::vector<int64_t>{60, 61, 62, 63}, {}, true);
+        const auto mg = pinned.best(std::vector<int64_t>{70, 71, 72, 73}, {}, true);
+        check(mf.spilled && mg.spilled, "the two oldest records are findable before pinning");
+        check(pinned.ref(mf.id) == 1 && pinned.ref(mg.id) == 1, "an active session pins its record (refs in memory)");
+        check(pinned.park(image({90, 91, 92})), "I parks: the budget evicts the oldest unpinned (H)");
+        check(pinned.evictions() == 1 && pinned.spilled_entries() == 3, "one eviction, three records remain");
+        check(pinned.best(std::vector<int64_t>{80, 81, 82, 83}, {}, true).tokens == 0, "the oldest unpinned was the victim");
+        check(pinned.best(std::vector<int64_t>{60, 61, 62, 63}, {}, true).spilled &&
+              pinned.best(std::vector<int64_t>{70, 71, 72, 73}, {}, true).spilled, "the pinned pair survived");
+        SavedConversation back;
+        check(pinned.restore_spilled_exact(mf.id, mf.tokens, std::vector<int64_t>{60, 61, 62, 63}, {}, back) &&
+              back.live.ids == std::vector<int32_t>({60, 61, 62}), "the pinned record restores");
+        pinned.unref(mf.id);
+        pinned.unref(mg.id);
+        check(pinned.spilled_entries() == 2, "the restore consumed mf's record; two unpinned records stand");
+    }
+    {   // R4-capacity B: boot adoption under a budget — planted parked files plus a persisted manifest;
+        // adoption evicts over-budget records (oldest first), the kept count is corrected, and the
+        // manifest re-dump validates so the next boot adopts the post-eviction set
+        auto c = fresh();
+        for (int32_t head : {100, 110, 120, 130})
+            check(c.park(image({head, head + 1, head + 2})), "planted park");
+        const size_t unit = c.spilled_bytes() / 4;   // exact record-accounting bytes: the budget's currency
+        check(unit > 0, "the planted records' bytes set the unit");
+        std::vector<uint8_t> blob = c.dump_manifest();
+        const std::vector<uint8_t> pristine = blob;
+        std::vector<std::string> present;
+        for (const auto& de : fs::directory_iterator(dir)) present.push_back(de.path().filename().string());
+        ConversationCache next(true, 1 << 20, 3 * unit);   // a new process under the tight budget
+        next.set_spill_hooks(hooks);
+        std::string err;
+        check(next.adopt_manifest(blob, present, err) && err.empty(), "restart: the manifest adopts");
+        check(next.spilled_entries() == 3, "adoption reports the corrected kept count under the budget");
+        check(next.evictions() == 1, "adoption evicted the oldest over-budget record");
+        check(on_disk() == 3, "the evicted leaf is gone from disk: adoption's keep-list cannot resurrect it");
+        const std::vector<int64_t> oldest_prompt{100, 101, 102, 103};
+        check(next.best(oldest_prompt, {}, true).tokens == 0, "the evicted record's marks no longer match");
+        const std::vector<int64_t> newest_prompt{130, 131, 132, 133};
+        check(next.best(newest_prompt, {}, true).tokens == 3, "the newest adopted record still matches");
+        // the re-dumped manifest validates: a third process adopts the post-eviction set
+        const std::vector<uint8_t> re = next.dump_manifest();
+        ConversationCache third(true, 1 << 20, 3 * unit);
+        third.set_spill_hooks(hooks);
+        check(third.adopt_manifest(re, present, err) && third.spilled_entries() == 3 &&
+              third.evictions() == 0, "the re-dumped manifest checksum validates and adopts the post-eviction set");
+        ConversationCache tight(true, 1 << 20, 2 * unit);
+        tight.set_spill_hooks(hooks);
+        check(tight.adopt_manifest(pristine, present, err) && tight.spilled_entries() == 2 &&
+              tight.evictions() == 2, "an over-budget adoption evicts oldest-first down to the cap");
+    }
+    fs::remove_all(dir);
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
