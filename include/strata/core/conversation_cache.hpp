@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -244,6 +246,30 @@ public:
         int64_t tokens = 0;
         bool live = false;
         uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
+        bool spilled = false;  // the match lives in a session file; restore_spilled reads it back
+    };
+
+    // The engine's wiring of the disk tier (generate.cpp fills it).  `write` serializes one entry (session file
+    // format v1); `read` refuses a foreign identity or a corrupt file (fail-closed, the caller drops the entry);
+    // `remove` deletes the file behind a manifest record.  `admit_write` is the RAM preflight of a spill write
+    // (the transient dirty pages of the serialization): false = do not write to disk now.
+    struct SpillHooks {
+        std::string dir;
+        std::function<bool(const SavedConversation&, const std::string& path, std::string& error)> write;
+        std::function<bool(const std::string& path, SavedConversation& out, std::string& error)> read;
+        std::function<bool(const std::string& path)> remove;
+        std::function<bool(size_t need_bytes)> admit_write;
+    };
+
+    // The manifest record of one spilled entry: the key hashes (live state first, then the checkpoints), the live
+    // state's token count, the geometry it was captured with, and the file.
+    struct Spilled {
+        std::vector<std::pair<uint64_t, int64_t>> marks;   // (key hash, token count)
+        int64_t tokens = 0;                                // the live state's tokens at spill time
+        std::array<int64_t, 18> geometry{};
+        bool cvec = true;
+        size_t bytes = 0;                                  // the RAM the spill freed
+        std::string path;
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
@@ -261,7 +287,56 @@ public:
     int64_t longest_tokens() const {
         int64_t n = 0;
         for (const auto& e : entries_) n = std::max<int64_t>(n, (int64_t) e.live.ids.size());
+        for (const auto& s : spilled_) n = std::max<int64_t>(n, s.tokens);
         return n;
+    }
+    // --- spill state ---
+    void set_spill_hooks(SpillHooks hooks) {
+        hooks_ = std::move(hooks);
+        spill_ready_ = !hooks_.dir.empty() && (bool) hooks_.write && (bool) hooks_.read;
+    }
+    bool spill_ready() const { return spill_ready_; }
+    void set_spill_cooldown(double seconds) { spill_cooldown_s_ = seconds; }
+    void set_spill_clock(std::function<double()> now) { spill_clock_ = std::move(now); }
+    size_t spills() const { return spills_; }
+    size_t spilled_entries() const { return spilled_.size(); }
+    size_t spilled_bytes() const { return spilled_bytes_; }
+    size_t spilled_restores() const { return spilled_restores_; }
+    size_t failed_spills() const { return failed_spills_; }
+    double spill_ms() const { return spill_ms_; }
+    const std::string& last_spill_error() const { return last_spill_error_; }
+
+    // Spill one eligible entry (oldest first) to disk and free its RAM without an eviction: the gate-refusal loop's
+    // unit of work.  False when nothing is eligible (pins, the hysteresis cooldown) or the write failed - nothing
+    // is dropped on a failure (fail-open keeps the current behaviour at the gate).
+    bool spill_one() {
+        if (!spill_ready_) return false;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (spill_write(i)) {
+                bytes_ -= entries_[i].bytes();
+                erase(i);
+                return true;
+            }
+        return false;
+    }
+    // Read a spilled entry back; the manifest record goes (the image becomes the caller's active state).  A file
+    // that no longer reads (corrupt, identity changed) is dropped from the manifest with its file: fail-open.
+    bool restore_spilled(size_t index, SavedConversation& out) {
+        out = {};
+        if (index >= spilled_.size()) return false;
+        std::string error;
+        const bool ok = hooks_.read && hooks_.read(spilled_[index].path, out, error);
+        if (!ok) {
+            last_spill_error_ = error.empty() ? "the spilled session file does not read back" : error;
+            if (hooks_.remove) hooks_.remove(spilled_[index].path);
+            spilled_bytes_ -= spilled_[index].bytes;
+            spilled_.erase(spilled_.begin() + (std::ptrdiff_t) index);
+            return false;
+        }
+        ++spilled_restores_;
+        spilled_bytes_ -= spilled_[index].bytes;
+        spilled_.erase(spilled_.begin() + (std::ptrdiff_t) index);
+        return true;
     }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
@@ -312,10 +387,25 @@ public:
             if (e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > best.tokens) best = {i, n, live, serials_[i]};
+                if (n > best.tokens) best = {i, n, live, serials_[i], false};
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
+        }
+        // the disk tier: a spilled entry matches through its manifest marks (the live state and each checkpoint).
+        // Only a strictly longer prefix than the best RAM match wins: a restore costs a file read.
+        if (!spilled_.empty() && spill_ready_) {
+            std::vector<uint64_t> dig;
+            conversation_spill_prefix_digests(prompt.begin(), prompt.end(), dig);
+            for (size_t i = spilled_.size(); i-- > 0;) {
+                const auto& s = spilled_[i];
+                if (s.cvec != cvec) continue;
+                for (const auto& [key, n] : s.marks) {
+                    if (n <= 0 || n >= (int64_t) prompt.size() || n <= best.tokens) continue;
+                    if (conversation_spill_key_at(dig, n, images.data(), images.size()) == key)
+                        best = {i, n, false, 0, true};
+                }
+            }
         }
         return best;
     }
@@ -349,6 +439,7 @@ public:
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
     bool borrows(const Match& m) const {
+        if (m.spilled) return false;   // a manifest record is not a RAM entry: index is not serials_'s
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
@@ -394,8 +485,24 @@ public:
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
-            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!evict_oldest()) return false;
+            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to).
+            // With the disk tier wired, the victim is spilled first (the plan's active path: the budget eviction
+            // writes a session file instead of dropping); a spill that fails falls back to the drop.  A victim
+            // inside the hysteresis cooldown is not evicted at all - the parking is refused rather than thrashing
+            // (or dropping) a fresh conversation; later candidates are still tried.
+            bool evicted = false;
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].pinned()) continue;
+                if (guarded_ != 0 && serials_[i] == guarded_) continue;
+                if (spill_ready_ && now() - metas_[i].last_activity < spill_cooldown_s_) continue;
+                spill_write(i);   // spilled, or failed -> the current behaviour: dropped
+                bytes_ -= entries_[i].bytes();
+                erase(i);
+                ++evictions_;
+                evicted = true;
+                break;
+            }
+            if (!evicted) return false;
         }
         return true;
     }
@@ -424,6 +531,9 @@ public:
         const size_t n = entries_.size();
         entries_.clear();
         serials_.clear();
+        metas_.clear();
+        spilled_.clear();
+        spilled_bytes_ = 0;
         bytes_ = 0;
         reuse_ = {};
         return n;
@@ -461,6 +571,34 @@ public:
                 continue;
             }
             ++i;
+        }
+        // the disk tier: a spilled copy whose deepest mark the outgoing chain holds is stale the same way - its
+        // file goes with the manifest record (the newer park carries its content forward)
+        if (!spilled_.empty()) {
+            std::vector<uint64_t> dig;
+            conversation_spill_prefix_digests(ids.begin(), ids.end(), dig);
+            auto chain_key = [&](int64_t n, const ConversationImageKey* imgs, size_t n_imgs) {
+                if (n <= 0 || n > (int64_t) ids.size()) return uint64_t(0);
+                return conversation_spill_key_at(dig, n, imgs, n_imgs);
+            };
+            for (size_t i = spilled_.size(); i-- > 0;) {
+                const auto& s = spilled_[i];
+                std::pair<uint64_t, int64_t> deepest{0, 0};
+                for (const auto& m : s.marks) if (m.second > deepest.second) deepest = m;
+                if (deepest.second <= 0 || s.cvec != cvec) continue;
+                bool stale = false;
+                if (chain_key(deepest.second, images.data(), images.size()) == deepest.first) stale = true;
+                if (!stale)
+                    for (const auto& k : checkpoints)
+                        if ((int64_t) k.ids.size() == deepest.second &&
+                            conversation_spill_key(k.ids, k.imgs) == deepest.first) { stale = true; break; }
+                if (stale) {
+                    if (hooks_.remove) hooks_.remove(s.path);
+                    spilled_bytes_ -= s.bytes;
+                    spilled_.erase(spilled_.begin() + (std::ptrdiff_t) i);
+                    ++dropped;
+                }
+            }
         }
         superseded_ += dropped;
         return dropped;
@@ -521,6 +659,7 @@ public:
         if (!make_room(n, held)) return false;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
+        metas_.push_back({now()});
         bytes_ += n;
         return true;
     }
@@ -529,14 +668,73 @@ private:
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
+        metas_.erase(metas_.begin() + (std::ptrdiff_t) index);
     }
+
+    struct Meta {
+        double last_activity = 0;   // the clock at put: the hysteresis never spills the recently active entries
+    };
+
+    double now() const { return spill_clock_ ? spill_clock_() : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+    // Serialize entry `idx` into the spill directory and add the manifest record.  False when the tier is off,
+    // the entry is pinned or recently active (hysteresis), the RAM preflight refuses, or the write fails -
+    // every refusal leaves the entry in RAM for the caller's fall-back (fail-open).
+    bool spill_write(size_t idx) {
+        if (!spill_ready_ || idx >= entries_.size()) return false;
+        const SavedConversation& e = entries_[idx];
+        if (e.pinned()) return false;
+        const double t = now();
+        if (t - metas_[idx].last_activity < spill_cooldown_s_) return false;
+        if (hooks_.admit_write && !hooks_.admit_write(e.bytes() + (size_t(32) << 20))) {
+            ++failed_spills_;
+            last_spill_error_ = "RAM admission refused the spill write";
+            return false;
+        }
+        Spilled m;
+        m.tokens = (int64_t) e.live.ids.size();
+        m.geometry = e.geometry;
+        m.cvec = e.cvec;
+        m.bytes = e.bytes();
+        if (!e.live.ids.empty())
+            m.marks.push_back({conversation_spill_key(e.live.ids, e.live.imgs), m.tokens});
+        for (const auto& c : e.checkpoints)
+            if (!c.ids.empty())
+                m.marks.push_back({conversation_spill_key(c.ids, c.imgs), (int64_t) c.ids.size()});
+        m.path = hooks_.dir + "/spill-" + std::to_string(++spill_seq_) + ".bin";
+        std::string error;
+        const double t0 = t;
+        if (!hooks_.write(e, m.path, error)) {
+            ++failed_spills_;
+            last_spill_error_ = error.empty() ? "the spill write failed" : error;
+            return false;
+        }
+        last_spill_error_.clear();
+        spill_ms_ += (now() - t0) * 1000.0;
+        ++spills_;
+        spilled_bytes_ += m.bytes;
+        spilled_.push_back(std::move(m));
+        return true;
+    }
+
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
+    std::deque<Meta> metas_;                // parallel to entries_: the last-activity clock for the spill hysteresis
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
     ConversationKvReuse reuse_;
+    // the disk tier
+    SpillHooks hooks_;
+    bool spill_ready_ = false;
+    double spill_cooldown_s_ = 120.0;
+    std::function<double()> spill_clock_;
+    std::deque<Spilled> spilled_;           // the RAM manifest: oldest spill first
+    uint64_t spill_seq_ = 0;
+    size_t spills_ = 0, spilled_bytes_ = 0, spilled_restores_ = 0, failed_spills_ = 0;
+    double spill_ms_ = 0;
+    std::string last_spill_error_;
 };
 
 } // namespace strata::core
