@@ -872,12 +872,17 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 
 
 class ConvCacheLog:
-    """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
-    cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
-    which is the log): read on from where it was last read, from the start of the engine's current run."""
-    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
+    """#596: the engine's conversation cache as its log tells it. The engine writes the parked/restored lines to
+    stderr; the log is read on from where it was last read, from the start of the engine's current run. Two log
+    shapes coexist: the old "parked N tokens ...; parked=P bytes=B evictions=E" / "restored N tokens ...; parked=P
+    bytes=B", and the 0.1.48+ shape that carries the entries= family instead ("parked N tokens ...; entries=E
+    bytes=B parks=P snapshot_bytes=... reused_kv_bytes=... dir_bytes=..." and "restored N tokens (...); entries=E
+    disk_bytes=B"). EVICTED is the new engine's separate eviction report ("evicted Z parked record(s) ...;
+    evictions=E"); DROPPED is unchanged across engine versions."""
+    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens")
+    EVICTED = re.compile(r"conversation cache: evicted \d+ parked record.*?evictions=(\d+)")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    _KV = re.compile(r"(\w+)=(\d+)")                       # any key=value tail: old parked= or new entries= family
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -921,12 +926,20 @@ class ConvCacheLog:
             m = self.EVENT.search(line)
             if m:
                 st = self.state
-                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
-                if m.group(5) is not None:
-                    st["evictions"] = int(m.group(5))
+                st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
+                for k, v in self._KV.findall(line):   # old "parked=P bytes=B evictions=E", new "entries=E bytes=B parks=..."
+                    if k in ("parked", "entries"):
+                        st["parked"] = int(v)
+                    elif k in ("bytes", "disk_bytes"):
+                        st["bytes"] = int(v)
+                    elif k == "evictions":
+                        st["evictions"] = int(v)
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
-                    st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
+                continue
+            m = self.EVICTED.search(line)
+            if m:
+                self.state["evictions"] = int(m.group(1))
                 continue
             m = self.DROPPED.search(line)
             if m:
