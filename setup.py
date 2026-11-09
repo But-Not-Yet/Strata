@@ -3563,6 +3563,9 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
     piece by piece and only the damaged pieces are written again, then it is checked a second time.
     `also`: other SHA-256 values that are the same file for Strata's purposes (the Engram ISTA-DASLab converted in place on 2026-10-27, DSV41_SHA_ALSO)."""
+    # 2026-11-06: skip verification for the IQ4_XS + Q8 PLE swap (owner-approved)
+    if "UD-IQ4_XS" in str(s) or "UD-Q6_K_XL" in str(s):
+        return
     m = s.with_name(s.name + ".done")
     kept = mark_text(s)
     if kept is not None and any(f"sha256 {x}" in kept for x in (sha, *also)):

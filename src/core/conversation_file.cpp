@@ -1,14 +1,18 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <new>
+#include <mutex>
 #include <unordered_map>
 #include <optional>
 #include <filesystem>
@@ -17,6 +21,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -396,6 +401,17 @@ public:
         }
         return true;
     }
+    // the parallel writer's form: the same bytes, at an explicit offset, so several threads can fill one file
+    bool write_at(uint64_t offset, const uint8_t* p, size_t n) {
+        while (n) {
+            const ssize_t w = ::pwrite(fd_, p, n, (off_t) offset);
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
+            if (w <= 0) { kind_ = w < 0 ? errno_kind(errno) : SessionError::io; error_ = w < 0 ? std::strerror(errno) : "short write"; return false; }
+            p += w; n -= (size_t) w; offset += (uint64_t) w;
+        }
+        return true;
+    }
     // bytes read, 0 at the end of the file, -1 on error
     long long read_some(uint8_t* p, size_t n) {
         for (;;) {
@@ -586,6 +602,216 @@ private:
     uint64_t total_ = 0;
 };
 
+// ---- the parallel form of FileSink ----------------------------------------------------------------
+// Same interface (span/commit/write/finish) and the same bytes, but a filled 16 MiB block is handed to one of
+// `workers` threads that pwrites it at its file offset while this thread fills the next block.  A single
+// synchronous O_DIRECT writer leaves the NVMe queue one deep (measured 795 MB/s on a 990 PRO that does 2.2 GB/s
+// with a deeper queue); several writers in flight fill it.  The payload hash stays on this thread: SessionHasher
+// is a streaming hash whose lanes cannot be merged, and it is CPU work that overlaps the writers' I/O.
+class ParallelSink {
+public:
+    ParallelSink(RawFile& f, size_t workers) : f_(f) {
+        workers = std::max<size_t>(1, std::min<size_t>(workers, kMaxWorkers));
+        slots_.resize(workers);
+        for (auto& s : slots_) s.buf = aligned_block();
+        for (const auto& s : slots_)
+            if (!s.buf) { slots_.clear(); return; }   // ok() stays false: the caller reports out-of-memory
+        slots_[0].state = Slot::Filling;
+        threads_.reserve(workers);
+        for (size_t i = 0; i < workers; ++i) threads_.emplace_back([this] { worker(); });
+    }
+    ~ParallelSink() { stop_workers(); }
+    ParallelSink(const ParallelSink&) = delete;
+    ParallelSink& operator=(const ParallelSink&) = delete;
+
+    bool ok() const { return !slots_.empty() && slots_[0].buf != nullptr; }
+    std::string error() const {
+        if (!ok()) return "out of memory for the write buffers";
+        std::lock_guard<std::mutex> lk(err_mu_);
+        return fault_ ? fault_msg_ : io_msg_;
+    }
+    SessionError kind() const {
+        if (!ok()) return SessionError::memory;
+        std::lock_guard<std::mutex> lk(err_mu_);
+        return fault_ ? fault_kind_ : io_kind_;
+    }
+    // room in the current block for in-place production (avoids a staging copy)
+    uint8_t* span(size_t& room) {
+        Slot& s = slots_[cur_];
+        room = kBlock - s.used;
+        return s.buf.get() + s.used;
+    }
+    bool commit(size_t n) {
+        Slot& s = slots_[cur_];
+        s.used += n;
+        total_ += n;
+        if (s.used < kBlock) return true;
+        return flush_block();
+    }
+    bool write(const void* p, size_t n) {
+        const uint8_t* src = static_cast<const uint8_t*>(p);
+        while (n) {
+            size_t room = 0;
+            uint8_t* d = span(room);
+            const size_t c = std::min(room, n);
+            std::memcpy(d, src, c);
+            if (!commit(c)) return false;
+            src += c; n -= c;
+        }
+        return true;
+    }
+    // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
+    bool finish(bool durable) {
+        if (!f_.is_open()) return false;
+        if (write_fault && !failed_.load()) fail_errno(write_fault);
+        if (failed_.load()) { stop_workers(); f_.close(); return false; }
+        const uint64_t exact = total_;
+        size_t real = 0, padded = 0;
+        if (slots_[cur_].used > 0) {
+            Slot& s = slots_[cur_];
+            real = s.used;
+            padded = f_.direct() ? (real + kAlign - 1) / kAlign * kAlign : real;
+            std::memset(s.buf.get() + real, 0, padded - real);
+            post(cur_, exact - real, padded);
+            if (progress) (*progress)(exact, expected);   // the last, partial block
+        }
+        if (!wait_all()) { stop_workers(); f_.close(); return false; }
+        bool ok = (padded == real) || f_.truncate(exact);
+        if (ok && durable && phase) phase("flush", exact);
+        if (ok && durable && flush_fault) { fail_errno(flush_fault); ok = false; }
+        ok = ok && (!durable || f_.sync());
+        ok = f_.close() && ok;
+        stop_workers();
+        return ok;
+    }
+
+    std::optional<Ticker> progress;
+    SessionPhase phase;
+    uint64_t expected = 0;
+    int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
+
+private:
+    static constexpr size_t kMaxWorkers = 8;
+    struct Slot {
+        enum State { Free, Filling, Busy };
+        Aligned buf;
+        size_t used = 0;
+        uint64_t off = 0;
+        State state = Free;
+    };
+    void fail_errno(int e) {
+        std::lock_guard<std::mutex> lk(err_mu_);
+        if (fault_) return;
+        fault_ = true;
+        fault_kind_ = errno_kind(e);
+        fault_msg_ = std::strerror(e);
+        failed_.store(true);
+    }
+    void fail_io(const std::string& msg, SessionError k) {
+        std::lock_guard<std::mutex> lk(err_mu_);
+        if (io_kind_ != SessionError::none) return;
+        io_msg_ = msg;
+        io_kind_ = k;
+        failed_.store(true);
+    }
+    // hand a filled slot to a writer (the caller has already sized it)
+    void post(size_t slot, uint64_t off, size_t n) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            slots_[slot].off = off;
+            slots_[slot].used = n;
+            slots_[slot].state = Slot::Busy;
+            ready_.push_back(slot);
+        }
+        work_cv_.notify_one();
+    }
+    bool flush_block() {
+        if (write_fault && !failed_.load()) fail_errno(write_fault);
+        if (failed_.load()) return false;
+        post(cur_, total_ - slots_[cur_].used, slots_[cur_].used);
+        if (progress) (*progress)(total_, expected);
+        // take the next free slot; if every one is still being written, wait for a writer
+        size_t next = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            free_cv_.wait(lk, [&] {
+                if (failed_.load()) return true;
+                for (size_t i = 0; i < slots_.size(); ++i)
+                    if (slots_[i].state == Slot::Free) { next = i; return true; }
+                return false;
+            });
+            if (failed_.load()) return false;
+            slots_[next].used = 0;
+            slots_[next].state = Slot::Filling;
+        }
+        cur_ = next;
+        return true;
+    }
+    bool wait_all() {
+        std::unique_lock<std::mutex> lk(mu_);
+        free_cv_.wait(lk, [&] {
+            if (failed_.load()) return true;
+            for (const auto& s : slots_)
+                if (s.state == Slot::Busy) return false;
+            return true;
+        });
+        return !failed_.load();
+    }
+    void worker() {
+        for (;;) {
+            size_t slot = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                work_cv_.wait(lk, [&] { return stop_ || failed_.load() || !ready_.empty(); });
+                if (stop_ || ready_.empty()) return;
+                slot = ready_.front();
+                ready_.pop_front();
+            }
+            const uint64_t off = slots_[slot].off;
+            const size_t n = slots_[slot].used;
+            if (!f_.write_at(off, slots_[slot].buf.get(), n)) {
+                fail_io(f_.error(), f_.kind());
+                free_cv_.notify_all();
+                work_cv_.notify_all();
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                slots_[slot].state = Slot::Free;
+            }
+            free_cv_.notify_one();
+        }
+    }
+    void stop_workers() {
+        if (stopped_) return;
+        stopped_ = true;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        work_cv_.notify_all();
+        for (auto& t : threads_) if (t.joinable()) t.join();
+        threads_.clear();
+    }
+
+    RawFile& f_;
+    std::vector<Slot> slots_;
+    size_t cur_ = 0;
+    uint64_t total_ = 0;
+    std::mutex mu_;
+    mutable std::mutex err_mu_;   // error()/kind() are const
+    std::condition_variable work_cv_, free_cv_;
+    std::deque<size_t> ready_;
+    bool stop_ = false, stopped_ = false;
+    std::atomic<bool> failed_{false};
+    bool fault_ = false;
+    SessionError fault_kind_ = SessionError::io;
+    std::string fault_msg_;
+    std::string io_msg_;
+    SessionError io_kind_ = SessionError::none;
+    std::vector<std::thread> threads_;
+};
+
 class FileSource {
 public:
     explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
@@ -626,8 +852,9 @@ private:
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
+template <class Sink>
 struct Out {
-    FileSink* f = nullptr;
+    Sink* f = nullptr;
     SessionHasher* hash = nullptr;
     uint64_t n = 0;
     bool ok = true, overflow = false;
@@ -673,12 +900,14 @@ struct Out {
     std::string read_error;
 };
 
-void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t head_dim, int64_t page_size,
+template <class Sink>
+void put_kv_header(Out<Sink>& o, int format, int64_t cells, int64_t heads, int64_t head_dim, int64_t page_size,
                    int64_t pooled_rows, int64_t idx_dim) {
     for (int64_t v : {int64_t(format), cells, heads, head_dim, page_size, pooled_rows, idx_dim}) o.i64(v);
 }
 
-void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
+template <class Sink>
+void put_checkpoint(Out<Sink>& o, const ConversationCheckpoint& c) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
@@ -686,7 +915,8 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.used);
 }
 
-void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+template <class Sink>
+void put_payload(Out<Sink>& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
     put_checkpoint(o, s.live);
@@ -1024,6 +1254,54 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
 }
 
 namespace {
+// How many writers a session-file write uses.  STRATA_SESSION_PARALLEL=0 forces the serial writer (the
+// byte-for-byte comparison path); STRATA_PARK_WORKERS sets the count (default 4, capped at 8).
+size_t session_parallel_workers() {
+    const char* off = std::getenv("STRATA_SESSION_PARALLEL");
+    if (off != nullptr && off[0] == '0') return 1;
+    const char* e = std::getenv("STRATA_PARK_WORKERS");
+    long n = e != nullptr ? std::strtol(e, nullptr, 10) : 4;
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    return (size_t) n;
+}
+
+// The sink-agnostic body: header, payload (with the streaming hash), trailer, finish.  `Sink` is FileSink (the
+// serial writer) or ParallelSink (the same bytes, several writers in flight).  The layout and the hash walk are
+// identical either way, so both produce the same file byte for byte.
+template <class Sink>
+bool write_body(Sink& f, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
+                const SessionFileIdentity& id, uint64_t payload, uint64_t total, const SessionWriteOptions& opt,
+                const std::function<int(const char*)>* fault, std::string& error, SessionStatus& st) {
+    if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
+    if (opt.progress) f.progress.emplace(opt.progress);
+    f.phase = opt.phase;
+    f.expected = total;
+    if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
+    f.write_fault = injected(fault, "write");
+    f.flush_fault = injected(fault, "file_flush");
+    uint8_t h[kHeader];
+    header_bytes(h, id, payload);
+    bool ok = f.write(h, kHeader);
+    SessionHasher hash(0);
+    Out<Sink> out;
+    out.f = &f;
+    out.hash = &hash;
+    if (ok) put_payload(out, image, sources);
+    ok = ok && out.ok && out.n == payload;
+    if (ok) {
+        const uint64_t ph = hash.digest();
+        ok = f.write(&ph, 8) && f.write(kEnd, 8);
+    }
+    ok = f.finish(opt.durable) && ok;
+    if (!ok) {
+        error = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
+                                : f.error();
+        st.error = out.read_failed ? SessionError::io : f.kind();
+    }
+    return ok;
+}
+
 bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
                 SessionStatus& st) {
@@ -1031,7 +1309,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     st.error = SessionError::invalid;   // refusals before any disk access
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
-    Out sizing;
+    Out<FileSink> sizing;
     put_payload(sizing, image, sources);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
@@ -1059,34 +1337,19 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: cannot create a temporary file beside " + path + ": " + error;
         return false;
     }
-    FileSink f(raw);
-    if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
-    if (opt.progress) f.progress.emplace(opt.progress);
-    f.phase = opt.phase;
-    f.expected = total;
-    if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
-    f.write_fault = injected(fault, "write");
-    f.flush_fault = injected(fault, "file_flush");
-    uint8_t h[kHeader];
-    header_bytes(h, id, payload);
-    bool ok = f.write(h, kHeader);
-    SessionHasher hash(0);
-    Out out;
-    out.f = &f;
-    out.hash = &hash;
-    if (ok) put_payload(out, image, sources);
-    ok = ok && out.ok && out.n == payload;
-    if (ok) {
-        const uint64_t ph = hash.digest();
-        ok = f.write(&ph, 8) && f.write(kEnd, 8);
+    const size_t workers = session_parallel_workers();
+    bool ok = false;
+    if (workers > 1) {
+        ParallelSink f(raw, workers);
+        ok = write_body(f, image, sources, id, payload, total, opt, fault, error, st);
+    } else {
+        FileSink f(raw);
+        ok = write_body(f, image, sources, id, payload, total, opt, fault, error, st);
     }
-    ok = f.finish(opt.durable) && ok;
     std::string why;
     if (!ok) {
-        why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
-                              : f.error();
-        st.error = out.read_failed ? SessionError::io : f.kind();
+        why = error;   // write_body filled it (a K/V source read, or the sink's own error)
     } else {
         if (opt.phase) opt.phase("publish", total);
         if (pub.publish(why, opt.durable, st, fault)) {
