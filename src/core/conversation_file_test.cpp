@@ -349,6 +349,18 @@ int main() {
         const fs::path p = dir / "streamed.bin";
         check(session_file_write(p.string(), meta, sources, id, written, error), "streamed write succeeds");
         check(slurp(p) == image, "streamed write equals the captured-image write");
+        // the parallel writer must produce the same bytes as the serial one: same layout, same hash walk
+        {
+            const fs::path a = dir / "serial.bin", b = dir / "parallel.bin";
+            set_env("STRATA_SESSION_PARALLEL", "0");
+            check(session_file_write(a.string(), meta, sources, id, written, error), "serial write succeeds");
+            set_env("STRATA_SESSION_PARALLEL", "1");
+            set_env("STRATA_PARK_WORKERS", "4");
+            check(session_file_write(b.string(), meta, sources, id, written, error), "parallel write succeeds");
+            check(slurp(a) == slurp(b), "parallel write equals serial write byte for byte");
+            set_env("STRATA_SESSION_PARALLEL", nullptr);
+            set_env("STRATA_PARK_WORKERS", nullptr);
+        }
         // a failing source leaves no file
         auto broken = sources;
         broken[1].read = [](size_t, size_t, void*, size_t) { return false; };
