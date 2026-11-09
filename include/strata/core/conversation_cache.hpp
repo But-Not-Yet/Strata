@@ -419,7 +419,6 @@ public:
     size_t borrowed() const { return 0; }
     void count_borrow() {}
     bool evict_oldest() { return false; }                        // no RAM entry to evict
-    size_t evictions() const { return 0; }
     bool supersedes_richer(const std::vector<int32_t>&, const std::vector<ConversationImageKey>&,
                            const std::vector<ConversationCheckpoint>&, bool) const { return false; }
     size_t parked_prefix_tokens(const std::vector<int32_t>&, const std::vector<ConversationImageKey>&,
@@ -428,14 +427,6 @@ public:
     bool holds(const std::vector<Token>&, const std::vector<ConversationImageKey>&, bool) const { return false; }
     size_t slots() const { return 0; }
     size_t size() const { return spilled_.size(); }
-    size_t clear() {
-        const size_t n = spilled_.size();
-        for (auto& s : spilled_) if (hooks_.remove) hooks_.remove(s.path);
-        spilled_.clear();
-        spilled_bytes_ = 0;
-        reuse_ = {};
-        return n;
-    }
     // 0.1.58 wiring's names for the same counters (the disk-authoritative rename happened in the fork)
     size_t spills() const { return parks_; }
     size_t failed_spills() const { return failed_parks_; }
