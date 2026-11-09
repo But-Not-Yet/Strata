@@ -192,9 +192,9 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
-  add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
-  target_include_directories(session_save_reclaim_test PRIVATE include)
-  add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+  # session_save_reclaim_test: the 0.1.48 RAM-cache reclaim semantics.  The disk-authoritative cache has no
+  # RAM entries to reclaim (evict_oldest() is a no-op), so the test no longer applies; the source stays as the
+  # historical record of the pre-disk behaviour.
 endif()
 
 if(STRATA_HIP_GFX906)
