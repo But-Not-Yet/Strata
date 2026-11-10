@@ -16422,6 +16422,8 @@ int main(int argc, char** argv) {
                                          "tokens but picture %zu (at token %lld) is not the same as when it was saved "
                                          "(its embeddings changed): it cannot be reused (#2228)\n", (long long) deep,
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
+                }
+            }
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
             // R4 阶段 A: the segment tier's match competes with the whole file's; the deeper (or equal) one wins,
             // the segment first (a segment mount copies one prefix, never the whole file).  A whole-file record
