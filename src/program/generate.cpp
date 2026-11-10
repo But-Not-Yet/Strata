@@ -12235,28 +12235,6 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
-        auto park_source = [&](const ParkSource& src) -> bool {
-            // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
-            // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
-            // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
-            // sees a park that moves and ends one that does not.
-            struct ParkStage {
-                ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
-                ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
-            } park_stage;
-            // --conversation-cache-min-tokens: a short conversation is not worth one of the slots.  Parking is a
-            // switch-time decision, so a client's small side requests would otherwise park themselves and, once the
-            // cache is full, evict the long conversation they were interleaved with (oldest first) - the reuse it
-            // wanted.  Returning true is the same non-error skip the byte-budget and RAM-floor paths below take.
-            if (!conversations.wants((int64_t) src.ids.size())) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
-                                     "minimum; parked=%zu)\n",
-                             src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
-                return true;
-            }
-        // Park-on-displacement (disk-authoritative): a displaced conversation is serialized into a session file
-        // here (format v1: the identity binds it to this engine, the read validates it before any use) instead of
-        // being held in RAM.  Phase one: a restart clears the directory - the cache does not survive a restart yet.
         constexpr uint64_t kParkWriteMarginBytes = 64ull << 20;   // the write's working margin, one figure everywhere
         constexpr uint64_t kParkStagingBytes = 16ull << 20;       // the file writer's aligned block (conversation_file.cpp)
         if (!o.conversation_cache_dir.empty()) {
@@ -12274,7 +12252,7 @@ int main(int argc, char** argv) {
                 strata::core::SessionFileIdentity id;
                 if (!session_identity(id, e, {})) return false;
                 strata::core::SessionWriteOptions wo;
-                wo.min_free_bytes = image.bytes() + (64ull << 20);   // the file itself plus the margin
+                wo.min_free_bytes = image.bytes() + kParkWriteMarginBytes;   // the file itself plus the margin
                 size_t bytes = 0;
                 return strata::core::session_file_write(path, image, id, bytes, e, wo, nullptr);
             };
@@ -12286,7 +12264,7 @@ int main(int argc, char** argv) {
                 strata::core::SessionWriteOptions wo;
                 size_t full = meta.bytes();
                 for (const auto& s : sources) for (size_t n : s.sizes) full += n;
-                wo.min_free_bytes = full + (64ull << 20);
+                wo.min_free_bytes = full + kParkWriteMarginBytes;
                 return strata::core::session_file_write(path, meta, sources, id, written, e, wo, nullptr);
             };
             hooks.read = [&](const std::string& path, strata::core::SavedConversation& out, std::string& e,
@@ -12304,8 +12282,8 @@ int main(int argc, char** argv) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 limits.admit = [floor, &o](uint64_t need, std::string& why) {
                     const auto mem = strata::core::sample_host_memory();
-                    if (strata::core::conversation_memory_admit(
-                            mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
+                    const auto avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                    if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
                     why = "not enough RAM to read the parked conversation (" + std::to_string(need >> 20) +
                           " MiB plus a floor of " + std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed)";
                     return false;
@@ -12382,7 +12360,309 @@ int main(int argc, char** argv) {
                              removed, clear_error.empty() ? "" : (std::string(" (WARNING: ") + clear_error + ")").c_str());
             }
             }
-        };
+        }
+        auto park_source = [&](const ParkSource& src) -> bool {
+            // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
+            // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
+            // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
+            // sees a park that moves and ends one that does not.
+            struct ParkStage {
+                ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
+                ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+            } park_stage;
+            // --conversation-cache-min-tokens: a short conversation is not worth a spill file.  Parking is a
+            // switch-time decision, so a client's small side requests would otherwise park themselves and, once the
+            // spill directory is full, evict the long conversation they were interleaved with (oldest park first) -
+            // the reuse it wanted.  Returning true is the same non-error skip a failed write takes; nothing is
+            // written and nothing is evicted (park() re-checks the floor as the last line of defence).
+            if (!conversations.wants((int64_t) src.ids.size())) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
+                                     "minimum; parked=%zu)\n",
+                             src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.spilled_entries());
+                return true;
+            }
+            // #342: before the capture, the copies of this conversation a turn back go (they hold nothing the
+            // outgoing chain does not, apart from the tail this conversation rewrote)
+            if (const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, checks, src.cvec))
+                std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                             "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies",
+                             conversations.spilled_entries());
+            // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
+            // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
+            // stage parts for the capture and put back together whichever way this ends (no running state copied).
+            const size_t n_st = stages.size();
+            // the draft layer's K/V lives on the last stage's GPU (the drafter is loaded there): with a split it is
+            // saved with that stage's image, under its device; stage 0's image holds none
+            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();   // no --mtp: no draft K/V (snapshots accept null)
+            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? &mtp.kv_state() : nullptr; };
+            strata::core::ConversationCheckpointSplit cs;
+            if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);   // #752: two-phase; a bad_alloc leaves `checks` whole
+            struct MergeBack {
+                strata::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
+                ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
+            } merge_back{cs, checks, n_st > 0};
+            const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
+            auto reuse = conversations.take_reuse();
+            std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
+            stage_reuse.resize(n_st);
+            reuse.stages.clear();
+            // the later stages' estimates, each with its own retained K/V when it still fits
+            size_t stage_estimate = 0, stage_retained = 0;
+            for (size_t k = 0; k < n_st; ++k) {
+                auto& st = stages[k];
+                const strata::core::OnDevice on(st->dev);
+                const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+                size_t b = 0;
+                if (!strata::core::conversation_snapshot_bytes(view_k, st->src.session, g, draft_of(k), b, err)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
+                                 st->dev, err.c_str());
+                    err.clear();
+                    return true;
+                }
+                if (!stage_reuse[k].kv.empty()) {
+                    size_t r = 0;
+                    if (strata::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, st->src.session, g, draft_of(k),
+                                                                          r, err)) {
+                        b = r;
+                        stage_retained += stage_reuse[k].bytes();
+                    } else {
+                        stage_reuse[k] = {};
+                        err.clear();
+                    }
+                }
+                stage_estimate += b;
+            }
+            // The size estimate feeds no admission any more (a park holds none): it runs only for its
+            // recoverable-miss fail-open - a GPU-side miss skips parking instead of failing the request.
+            size_t estimate = 0;
+            if (!strata::core::conversation_snapshot_bytes(view, src.session, g, draft0, estimate, err)) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
+                return true;
+            }
+            const size_t fresh_estimate = estimate;
+            if (!reuse.kv.empty() && !strata::core::conversation_snapshot_capture_bytes(
+                    reuse, view, src.session, g, draft0, estimate, err)) {
+                reuse = {};
+                estimate = fresh_estimate;
+                err.clear();
+            }
+            estimate += stage_estimate;
+            (void) estimate;
+            const auto t0 = Clock::now();
+            try {
+                if (n_st == 0) {
+                    // Single GPU: park without a host K/V image.  The meta carries the running state and the
+                    // checkpoints; every K/V layer is read from the src.ids state by the file writer's aligned block.
+                    // The admission therefore covers the meta plus one segment meta plus the block, not the
+                    // whole snapshot.  A refusal skips the park (the next turn cold-reads) instead of stalling
+                    // the engine in a multi-GB allocation.
+                    size_t meta_estimate = 0;
+                    if (!strata::core::conversation_snapshot_meta_bytes(view, src.session, g, draft0, meta_estimate, err)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                        err.clear();
+                        return true;
+                    }
+                    size_t max_checkpoint = 0;
+                    for (const auto& c : view.checkpoints) max_checkpoint = std::max(max_checkpoint, c.bytes());
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                    const size_t allocation = meta_estimate + kParkStagingBytes +
+                                              (conv_segments.enabled() ? max_checkpoint : 0) + (64ull << 20);
+                    {
+                        const auto mem = strata::core::sample_host_memory();
+                        if (!strata::core::conversation_memory_admit(
+                                mem ? std::optional<uint64_t>(mem->available) : std::nullopt, allocation, floor)) {
+                            std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; "
+                                         "need %zu MiB plus %lld MiB floor, %s; %zu parked)\n",
+                                         allocation >> 20, (long long) o.conversation_cache_min_free_mib,
+                                         ram_note(mem).c_str(), conversations.spilled_entries());
+                            return true;
+                        }
+                    }
+                    // The retained K/V is not needed by a streamed park; free it before the meta capture.
+                    reuse = {};
+                    stage_reuse.clear();
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> sources;
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, view, src.session, g, draft0, err)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (streamed sources: %s)\n",
+                                     err.c_str());
+                        err.clear();
+                        return true;
+                    }
+                    size_t image_bytes = meta.bytes();
+                    for (const auto& s : sources) for (size_t n : s.sizes) image_bytes += n;
+                    strata::core::SegmentParkStats seg_stats;
+                    const auto t_seg = Clock::now();
+                    if (conv_segments.enabled())
+                        seg_stats = strata::core::conversation_segment_park_streamed(conv_segments, meta, sources);
+                    if (seg_stats.admitted || seg_stats.deduped || seg_stats.failed)
+                        std::fprintf(stderr, "strata serve: conversation segment cache: parked %zu segment(s) "
+                                     "(%zu already on disk, %zu failed) in %.1f ms; entries=%zu dir_bytes=%zu\n",
+                                     seg_stats.admitted, seg_stats.deduped, seg_stats.failed,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_seg).count(),
+                                     conv_segments.entries(), conv_segments.dir_bytes());
+                    if (seg_stats.admitted && o.conversation_cache_persist) {
+                        std::string seg_dir = o.conversation_segment_dir;
+                        if (seg_dir.empty() && !o.conversation_cache_dir.empty())
+                            seg_dir = o.conversation_cache_dir + "/segments";
+                        if (!seg_dir.empty()) {
+                            std::string werr;
+                            if (!strata::core::conversation_manifest_write(seg_dir + "/segment-manifest-v1.bin",
+                                                                           conv_segments.dump_manifest(), werr))
+                                std::fprintf(stderr, "strata serve: conversation segment cache: WARNING: cannot persist "
+                                             "the segment manifest (%s)\n", werr.c_str());
+                        }
+                    }
+                    const size_t evicted0 = conversations.evictions();
+                    const bool parked = conversations.park_streamed(std::move(meta), std::move(sources), image_bytes);
+                    if ((parked || conversations.evictions() > evicted0) && o.conversation_cache_persist) {
+                        std::string werr;
+                        if (!strata::core::conversation_manifest_write(o.conversation_cache_dir + "/parked-manifest-v1.bin",
+                                                                       conversations.dump_manifest(), werr))
+                            std::fprintf(stderr, "strata serve: conversation cache: WARNING: cannot persist the manifest "
+                                         "(%s)\n", werr.c_str());
+                    }
+                    if (parked) {
+                        std::fprintf(stderr, "strata serve: conversation cache: parked %zu tokens to disk in %.1f ms; "
+                                     "entries=%zu bytes=%zu parks=%zu snapshot_bytes=%zu reused_kv_bytes=0 "
+                                     "dir_bytes=%zu\n",
+                                     src.ids.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                     conversations.spilled_entries(), conversations.spilled_bytes(),
+                                     conversations.parks(), image_bytes,
+                                     conversations.dir_bytes());
+                        const size_t entries = conversations.spilled_entries();
+                        const double budget = 1.15 * (double) entries * (double) conversations.max_snapshot_bytes();
+                        if ((double) conversations.dir_bytes() > budget)
+                            std::fprintf(stderr, "strata serve: conversation cache: WARNING: the spill directory holds "
+                                         "%zu bytes over %zu entries, above their budget (%.0f x the largest snapshot, %zu bytes)\n",
+                                         conversations.dir_bytes(), entries,
+                                         conversations.max_snapshot_bytes() ? (double) conversations.dir_bytes() /
+                                                                              (double) conversations.max_snapshot_bytes() : 0.0,
+                                         conversations.max_snapshot_bytes());
+                    } else {
+                        std::fprintf(stderr, "strata serve: conversation cache: WARNING: the park write failed (%s); "
+                                     "the outgoing conversation is dropped; entries=%zu bytes=%zu\n",
+                                     conversations.last_error().c_str(), conversations.spilled_entries(),
+                                     conversations.spilled_bytes());
+                    }
+                    if (conversations.evictions() > evicted0)
+                        std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked record(s) under the"
+                                     " spill budget (the park write itself %s); evictions=%zu\n",
+                                     conversations.evictions() - evicted0, parked ? "succeeded" : "failed",
+                                     conversations.evictions());
+                    return true;
+                }
+                // The RAM guard's one admission check for the capture (upstream's --memory-limit-mib guard,
+                // absorbed without its eviction loop): the disk park holds no RAM afterwards, but the capture
+                // itself allocates the snapshot in host RAM, and under a cgroup / --memory-limit-mib limit that
+                // allocation is what must stay under the floor.  Fail-open: a refusal skips the park (the state
+                // is dropped, the same loss a failed write takes) and never evicts a parked conversation - the
+                // parked states src.ids on disk, freeing their files would credit no RAM back to this check.
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                const size_t retained = reuse.bytes() + stage_retained;
+                const size_t additional = estimate > retained ? estimate - retained : 0;
+                {
+                    const auto mem = strata::core::sample_host_memory();
+                    if (!strata::core::conversation_memory_admit(
+                            mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; %zu parked)\n",
+                                     additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
+                                     conversations.spilled_entries());
+                        return true;
+                    }
+                }
+                strata::core::SavedConversation image;
+                size_t reused_bytes = 0;
+                if (!strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                        std::move(reuse), &reused_bytes)) return false;
+                for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
+                    auto& st = stages[k];
+                    const strata::core::OnDevice on(st->dev);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+                    strata::core::SavedConversation part;
+                    if (!strata::core::conversation_snapshot_save(part, view_k, st->src.session, g, draft_of(k), err,
+                            std::move(stage_reuse[k]), &reused_bytes))
+                        return false;
+                    image.stage_images.push_back(std::move(part));
+                }
+                const size_t snapshot_bytes = image.bytes();
+                // R4 阶段 A: the stable segments go to their own tier BEFORE the whole file is written (the image
+                // is intact for both).  Zero work while the segment cache is off; a failed segment write is
+                // fail-open and never blocks the whole-file park.
+                strata::core::SegmentParkStats seg_stats;
+                const auto t_seg = Clock::now();
+                if (n_st == 0) seg_stats = strata::core::conversation_segment_park(conv_segments, image);
+                if (seg_stats.admitted || seg_stats.deduped || seg_stats.failed)
+                    std::fprintf(stderr, "strata serve: conversation segment cache: parked %zu segment(s) "
+                                 "(%zu already on disk, %zu failed) in %.1f ms; entries=%zu dir_bytes=%zu\n",
+                                 seg_stats.admitted, seg_stats.deduped, seg_stats.failed,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_seg).count(),
+                                 conv_segments.entries(), conv_segments.dir_bytes());
+                // The restart-survival patch: persist the segment manifest beside its files (a new segment is
+                // the change worth writing; a dedup touch is not).
+                if (seg_stats.admitted && o.conversation_cache_persist) {
+                    std::string seg_dir = o.conversation_segment_dir;
+                    if (seg_dir.empty() && !o.conversation_cache_dir.empty()) seg_dir = o.conversation_cache_dir + "/segments";
+                    if (!seg_dir.empty()) {
+                        std::string werr;
+                        if (!strata::core::conversation_manifest_write(seg_dir + "/segment-manifest-v1.bin",
+                                                                       conv_segments.dump_manifest(), werr))
+                            std::fprintf(stderr, "strata serve: conversation segment cache: WARNING: cannot persist "
+                                         "the segment manifest (%s)\n", werr.c_str());
+                    }
+                }
+                // R4-capacity: count the evictions this park's attempt makes (evict-then-admit runs before
+                // the write, so a full directory frees bytes and then admits — never skips the park).
+                const size_t evicted0 = conversations.evictions();
+                const bool parked = conversations.park(std::move(image));   // the write frees the RAM (fail-open: a drop)
+                // The restart-survival patch: persist the spill manifest on every successful park (the new
+                // record is the change worth writing; drops and restores leave ghosts that adoption filters).
+                // R4-capacity: an eviction — before the write (evict-then-admit) or after a failed one — is a
+                // change to the manifest too, so the dump runs whenever either happened.
+                if ((parked || conversations.evictions() > evicted0) && o.conversation_cache_persist) {
+                    std::string werr;
+                    if (!strata::core::conversation_manifest_write(o.conversation_cache_dir + "/parked-manifest-v1.bin",
+                                                                   conversations.dump_manifest(), werr))
+                        std::fprintf(stderr, "strata serve: conversation cache: WARNING: cannot persist the manifest "
+                                     "(%s)\n", werr.c_str());
+                }
+                if (parked) {
+                    std::fprintf(stderr, "strata serve: conversation cache: parked %zu tokens to disk in %.1f ms; "
+                                 "entries=%zu bytes=%zu parks=%zu snapshot_bytes=%zu reused_kv_bytes=%zu "
+                                 "dir_bytes=%zu\n",
+                                 src.ids.size(),
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.spilled_entries(), conversations.spilled_bytes(),
+                                 conversations.parks(), snapshot_bytes, reused_bytes,
+                                 conversations.dir_bytes());
+                    const size_t entries = conversations.spilled_entries();
+                    const double budget = 1.15 * (double) entries * (double) conversations.max_snapshot_bytes();
+                    if ((double) conversations.dir_bytes() > budget)   // per-entry: 4x total false-alarms on long
+                        std::fprintf(stderr, "strata serve: conversation cache: WARNING: the spill directory holds "
+                                     "%zu bytes over %zu entries, above their budget (%.0f x the largest snapshot, %zu bytes)\n",
+                                     conversations.dir_bytes(), entries,
+                                     conversations.max_snapshot_bytes() ? (double) conversations.dir_bytes() /
+                                                                          (double) conversations.max_snapshot_bytes() : 0.0,
+                                     conversations.max_snapshot_bytes());
+                } else
+                    std::fprintf(stderr, "strata serve: conversation cache: WARNING: the park write failed (%s); "
+                                 "the outgoing conversation is dropped; entries=%zu bytes=%zu\n",
+                             conversations.last_error().c_str(), conversations.spilled_entries(),
+                             conversations.spilled_bytes());
+                if (conversations.evictions() > evicted0)
+                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked record(s) under the"
+                                 " spill budget (the park write itself %s); evictions=%zu\n",
+                                 conversations.evictions() - evicted0, parked ? "succeeded" : "failed",
+                                 conversations.evictions());
+            } catch (const std::bad_alloc&) {
+                // The active state has not been touched. Continue with normal
+                // prompt processing rather than killing a serving process.
+                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+            }
+            return true;
         };
         // The segment tier's own directory and hooks (R4 阶段 A): the same file format, identity and RAM floor
         // the spill tier uses, under a different directory and name prefix - the two never touch each other's
