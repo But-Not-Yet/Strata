@@ -105,6 +105,16 @@ inline void dequantize_q4_0(const uint8_t* b, float* out) {
     }
 }
 
+// Q4_1: 32 elements, 20 bytes: d, m (halves), then 16 packed pairs.
+inline void dequantize_q4_1(const uint8_t* b, float* out) {
+    const float d = fp16_to_fp32(read_u16(b));
+    const float m = fp16_to_fp32(read_u16(b + 2));
+    for (int j = 0; j < 16; ++j) {
+        out[j] = static_cast<float>(b[4 + j] & 15) * d + m;
+        out[j + 16] = static_cast<float>(b[4 + j] >> 4) * d + m;
+    }
+}
+
 // Q5_0: 32 elements, 22 bytes: d, qh[4] (32 fifth bits, bit i for element i), qs[16].
 inline void dequantize_q5_0(const uint8_t* b, float* out) {
     const float d = fp16_to_fp32(read_u16(b));
