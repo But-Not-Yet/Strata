@@ -448,6 +448,14 @@ macro(strata_cpu_native_experts)
     endif()
   endif()
   if(STRATA_CPU_X86)
+    # STRATA_CPU_REPLICA: the GPU's native expert arithmetic in AVX-512, for STRATA_CPU_PARITY=1 (runtime switch, off by
+    # default).  Compiled in on x86 only and only when the option is on; it runs only after cpu_avx512_ok() (F/BW/VL/DQ/VNNI/
+    # VBMI - no VPOPCNTDQ), which cpu_parity_init() checks before anything else.  The file is a wide-ISA TU: no scalar
+    # fallback lives in it, so a CPU without AVX-512 never enters it.
+    if(STRATA_CPU_REPLICA)
+      target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_CPU_REPLICA=1)
+      target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/replica_avx512.cpp)
+    endif()
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
@@ -461,6 +469,9 @@ macro(strata_cpu_native_experts)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(STRATA_CPU_REPLICA)
+      set_source_files_properties(src/kernels/cpu/replica_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    endif()
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -477,6 +488,11 @@ macro(strata_cpu_native_experts)
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+    if(STRATA_CPU_REPLICA)
+      # vpopcntdq is here for the IQ3_XXS sign mask, which the file itself enables only behind __builtin_cpu_supports
+      set_source_files_properties(src/kernels/cpu/replica_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+    endif()
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")

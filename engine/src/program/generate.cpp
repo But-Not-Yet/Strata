@@ -6270,6 +6270,14 @@ int main(int argc, char** argv) {
 #endif
         }
     }
+    // STRATA_CPU_PARITY=1 (experimental, off by default): the CPU pool's native expert rows run the GPU's AVX-512 replica
+    // (native_expert.cpp).  Asked only when the switch is set: one line says whether the pack, the CPU and the GPU build's
+    // SwiGLU exp all allow it, and why not when they do not.
+    if (std::getenv("STRATA_CPU_PARITY") != nullptr) {
+        std::string why;
+        strata::kernels::cpu::cpu_parity_init(strata::kernels::swiglu_sexp(), why);
+        std::fprintf(stderr, "strata generate: STRATA_CPU_PARITY: %s\n", why.c_str());
+    }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)

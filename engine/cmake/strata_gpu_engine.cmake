@@ -277,6 +277,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # plan v0.3 P6: the GGUF block layouts and codebook grids for the i-quant formats (third_party/ggml/ggml-common.h forwards to include/strata/quant/strata-quant-common.h)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
+  # STRATA_SWIGLU_SEXP (option, off by default): the routed experts' SwiGLU takes its exp from sexp.hpp instead of __expf, so
+  # the AVX-512 CPU replica (STRATA_CPU_PARITY) can match a GPU row bit for bit.  Defined here, in the source tree - this used
+  # to be a -D on CMAKE_HIP_FLAGS, which a fresh configure dropped silently.  swiglu_sexp() (iq_kernels.cu) reports it and
+  # cpu_parity_init() refuses to turn parity on without it.
+  if(STRATA_SWIGLU_SEXP)
+    target_compile_definitions(strata_kernels PRIVATE STRATA_SWIGLU_SEXP=1)
+  endif()
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu

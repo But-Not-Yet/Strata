@@ -12,6 +12,11 @@
 
 namespace strata::kernels {
 
+/// Whether this build's routed-expert SwiGLU calls sexp.hpp instead of __expf (STRATA_SWIGLU_SEXP, a build switch; the answer
+/// comes from iq_kernels.cu, the translation unit that uses it).  cpu_parity_init() refuses to turn the CPU replica on unless
+/// this is true: __expf on AMD is v_exp_f32 and no CPU reproduces it.
+bool swiglu_sexp() noexcept;
+
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
 /// The token-embedding types iq_embed_rows and iq_dequant_f32 read: the i-quants above and BF16 (30).

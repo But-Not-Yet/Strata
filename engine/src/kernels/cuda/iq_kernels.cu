@@ -30,6 +30,15 @@
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/sexp.hpp"
+// STRATA_SWIGLU_SEXP (a CMake option, off by default): the routed experts' SwiGLU takes its exp from sexp.hpp - Cody-Waite,
+// only correctly rounded operations - so an AVX-512 CPU row (replica_avx512.cpp, STRATA_CPU_PARITY) can match a GPU row bit
+// for bit.  __expf on AMD (v_exp_f32) is not correctly rounded and no CPU reproduces it.
+#ifdef STRATA_SWIGLU_SEXP
+#define STRATA_SWIGLU_EXP(x) strata::kernels::sexp(x)
+#else
+#define STRATA_SWIGLU_EXP(x) __expf(x)
+#endif
 #include "strata/kernels/pdl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -62,6 +71,14 @@
 #include <type_traits>
 
 namespace strata::kernels {
+bool swiglu_sexp() noexcept {
+#ifdef STRATA_SWIGLU_SEXP
+    return true;
+#else
+    return false;
+#endif
+}
+
 namespace {
 
 void check(const char* what) {
@@ -2791,7 +2808,7 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[i];
-    h[i] = (g / (1.0f + __expf(-g))) * up[i];
+    h[i] = (g / (1.0f + STRATA_SWIGLU_EXP(-g))) * up[i];
 }
 
 template<int TD>
@@ -3577,9 +3594,9 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
 #if defined(__HIPCC__)
-        const float h = (g / (1.0f + __expf(-g))) * up[i];
+        const float h = (g / (1.0f + STRATA_SWIGLU_EXP(-g))) * up[i];
 #else
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        const float h = __fmul_rn(g / (1.0f + STRATA_SWIGLU_EXP(-g)), up[i]);
 #endif
         q8_1_store(h, hq, i);
     }
@@ -3649,9 +3666,9 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
                 if (c < n && t == c) {
                     const float gg = gv[c] * sg, uu = uv[c] * su;
 #if defined(__HIPCC__)
-                    sh[c][sw] = (gg / (1.0f + __expf(-gg))) * uu;
+                    sh[c][sw] = (gg / (1.0f + STRATA_SWIGLU_EXP(-gg))) * uu;
 #else
-                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+                    sh[c][sw] = __fmul_rn(gg / (1.0f + STRATA_SWIGLU_EXP(-gg)), uu);
 #endif
                 }
             }
@@ -4617,9 +4634,9 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
     if (i >= n) return;   // n is a multiple of 32: whole warps only
     const float g = gate[i];
 #if defined(__HIPCC__)
-    const float xi = (g / (1.0f + __expf(-g))) * up[i];
+    const float xi = (g / (1.0f + STRATA_SWIGLU_EXP(-g))) * up[i];
 #else
-    const float xi = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);   // nvcc ignores the clang pragma: the product is rounded by hand, as swiglu_q8_1_entries_kernel does (#5100)
+    const float xi = __fmul_rn(g / (1.0f + STRATA_SWIGLU_EXP(-g)), up[i]);   // nvcc ignores the clang pragma: the product is rounded by hand, as swiglu_q8_1_entries_kernel does (#5100)
 #endif
     h[i] = xi;
     float amax = fabsf(xi), sum = xi;
@@ -7349,9 +7366,9 @@ bool gu_nt512() {
 __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
-    return (gg / (1.0f + __expf(-gg))) * uu;
+    return (gg / (1.0f + STRATA_SWIGLU_EXP(-gg))) * uu;
 #else
-    return __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+    return __fmul_rn(gg / (1.0f + STRATA_SWIGLU_EXP(-gg)), uu);
 #endif
 }
 
@@ -8195,9 +8212,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                 xi = rdna23_swiglu_prod(gg, uu);
             } else {
 #if defined(__HIPCC__)
-                xi = (gg / (1.0f + __expf(-gg))) * uu;
+                xi = (gg / (1.0f + STRATA_SWIGLU_EXP(-gg))) * uu;
 #else
-                xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+                xi = __fmul_rn(gg / (1.0f + STRATA_SWIGLU_EXP(-gg)), uu);
 #endif
             }
             const float amax = warp_max(fabsf(xi));
@@ -8920,7 +8937,7 @@ __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
         // Fused SwiGLU + Q8_1 quantize across cn entries (4 waves cover 16 entries in <=4 steps!)
         for (int j = wave; j < cn; j += 4) {
             const float gg = s_gu[j][lane], uu = s_gu[j][32 + lane];
-            const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+            const float xi = (gg / (1.0f + STRATA_SWIGLU_EXP(-gg))) * uu;
             float amax = fabsf(xi), sum = xi;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {

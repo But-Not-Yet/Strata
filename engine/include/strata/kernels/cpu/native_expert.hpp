@@ -76,6 +76,13 @@ constexpr size_t kNvfp4Tail = 16;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
+/// The experimental AVX-512 replica of the GPU's native expert rows (src/kernels/cpu/replica_avx512.cpp, STRATA_CPU_PARITY):
+/// called once at start-up with the GPU build's SwiGLU exp (swiglu_sexp()); true only when every check passed, and `why` says
+/// which one did not.  Not built (STRATA_CPU_REPLICA off, or not x86): always false.
+bool cpu_parity_init(bool gpu_sexp, std::string& why);
+/// Whether cpu_parity_init() turned the replica on: the pool's activation quantizers and row kernels then are its own.
+bool cpu_parity() noexcept;
+
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 

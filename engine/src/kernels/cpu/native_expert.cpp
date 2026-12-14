@@ -2,6 +2,9 @@
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
 #include "strata/kernels/cpu/native_expert.hpp"
+#if defined(STRATA_CPU_REPLICA)
+#include "strata/kernels/cpu/replica_avx512.hpp"
+#endif
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -505,6 +508,53 @@ bool q8k_avx1(int type) {
 }
 }  // namespace
 
+// STRATA_CPU_PARITY=1 (experimental, off by default): the CPU pool's native expert rows run the GPU's arithmetic in AVX-512
+// (replica_avx512.cpp) instead of the fastest kernel, so a CPU expert's result can be compared with the GPU's bit for bit.
+// Three things must hold and each is checked here, not assumed: the replica was built (STRATA_CPU_REPLICA, x86 only), the
+// GPU's SwiGLU uses the same sexp (STRATA_SWIGLU_SEXP, else its __expf is not reproducible), and every layer of the pack is
+// one of the supported formats with no Hadamard rotation at 2560/640.  Unset or not '1': nothing changes.
+namespace {
+#if defined(STRATA_CPU_REPLICA)
+bool g_parity = false;
+#endif
+}  // namespace
+bool cpu_parity() noexcept {
+#if defined(STRATA_CPU_REPLICA)
+    return g_parity;
+#else
+    return false;
+#endif
+}
+bool cpu_parity_init(bool gpu_sexp, std::string& why) {
+#if defined(STRATA_CPU_REPLICA)
+    g_parity = false;
+#endif
+    const char* e = std::getenv("STRATA_CPU_PARITY");
+    if (!e || e[0] != '1') { why = "off"; return false; }
+#if defined(STRATA_CPU_REPLICA)
+    if (!gpu_sexp) { why = "requires STRATA_SWIGLU_SEXP GPU build"; return false; }
+    if (!cpu_avx512_ok()) { why = "requires AVX-512 VNNI and VBMI"; return false; }
+    const auto& lay = expert_layout();
+    if (!lay.native) { why = "not a native pack"; return false; }
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        if (f.had_gu || f.had_d || !replica::gu_supported(f.gu_type) ||
+            !replica::down_supported(f.d_type) || f.n_embd != 2560 || f.n_ff != 640) {
+            why = "unsupported format, rotation or geometry at layer " + std::to_string(l);
+            return false;
+        }
+    }
+    static_assert(sizeof(replica::ActX) <= kNativeActBytes && sizeof(replica::ActH) <= kNativeHBytes, "replica activation slots");
+    g_parity = true;
+    why = "on (experimental; validate on target hardware)";
+    return true;
+#else
+    (void) gpu_sexp;
+    why = "requires x86 AVX-512";
+    return false;
+#endif
+}
+
 // STRATA_ACT_DUMP=<prefix> (research, off by default): the second moments of the vectors that enter the CPU experts, in the
 // basis the experts use (after the Hadamard rotation of a folded layer): per layer the gate/up input (the token's hidden
 // state, once per token) and the down input (the SwiGLU output, once per routed expert).  STRATA_ACT_DUMP_LAYERS=10,20 picks
@@ -602,6 +652,9 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+#if defined(STRATA_CPU_REPLICA)
+    if (g_parity) { replica::quant_x(x, (int) f.n_embd, *static_cast<replica::ActX*>(dst)); return; }
+#endif
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
@@ -627,6 +680,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+#if defined(STRATA_CPU_REPLICA)
+    if (g_parity) { replica::quant_h(h, (int) f.n_ff, f.d_type, *static_cast<replica::ActH*>(dst)); return; }
+#endif
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
@@ -664,6 +720,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         strata::core::Q4sBlobHeader hdr{};
         std::memcpy(&hdr, blob, sizeof hdr);
         q4s_gu_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
+#if defined(STRATA_CPU_REPLICA)
+    // STRATA_CPU_PARITY: the GPU's rows and its bit order, whatever the fastest kernel here would be
+    if (g_parity) {
+        replica::gu_rows(f.gu_type, nt, blob, f.gu_row, f.up_off, reinterpret_cast<const replica::ActX* const*>(act), ff, r0, r1);
         return;
     }
 #endif
@@ -911,6 +974,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         strata::core::Q4sBlobHeader hdr{};
         std::memcpy(&hdr, blob, sizeof hdr);
         q4s_down_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
+#if defined(STRATA_CPU_REPLICA)
+    // STRATA_CPU_PARITY: the GPU's rows and its bit order, whatever the fastest kernel here would be
+    if (g_parity) {
+        replica::down_rows(f.d_type, nt, blob + f.down_off, f.d_row, reinterpret_cast<const replica::ActH* const*>(hq), out, r0, r1);
         return;
     }
 #endif

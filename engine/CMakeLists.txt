@@ -206,6 +206,15 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # token gates identical).  arm64 was OFF until the gate/up loop's store-forwarding stall was fixed (OWN-2N2); the Spark pool decode then measured
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
+# STRATA_CPU_PARITY's replica (experimental): the GPU's native expert arithmetic (q8_1 activations, dpbusd sums, the format's
+# integer scale step, the butterfly reduce, sexp's SwiGLU) reimplemented in AVX-512 (src/kernels/cpu/replica_avx512.cpp) so a
+# CPU row can be compared with a GPU row bit for bit.  ON compiles the file into the CPU pool on x86; the runtime switch
+# STRATA_CPU_PARITY=1 then decides, and while it is unset nothing at all changes.  OFF leaves the file (and the switch) out.
+option(STRATA_CPU_REPLICA "Build the AVX-512 GPU-bit replica of the native expert rows (STRATA_CPU_PARITY; x86 only)" ON)
+# The routed experts' SwiGLU exp: sexp.hpp (Cody-Waite reduction + a degree-7 Horner polynomial, only correctly rounded
+# operations) instead of __expf.  __expf on AMD is v_exp_f32 and is not correctly rounded, so only this exp lets the AVX-512
+# CPU replica reproduce a GPU row bit for bit.  STRATA_CPU_PARITY=1 refuses to turn on without it.  OFF = 0.1.79's __expf.
+option(STRATA_SWIGLU_SEXP "SwiGLU's exp as the bit-reproducible sexp (needed by the AVX-512 CPU replica; off = __expf)" OFF)
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
