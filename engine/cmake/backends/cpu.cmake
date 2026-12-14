@@ -749,6 +749,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(copy_events_test src/prefill/copy_events_test.cpp)
   target_include_directories(copy_events_test PRIVATE include)
   add_test(NAME copy_events_test COMMAND copy_events_test)
+  # the DMA fetch plan's validity (header-only, CPU): what PcieFetchPlan accepts before any copy is queued
+  add_executable(pcie_fetch_plan_test tests/core/pcie_fetch_plan_test.cpp)
+  target_include_directories(pcie_fetch_plan_test PRIVATE include)
+  add_test(NAME pcie_fetch_plan_test COMMAND pcie_fetch_plan_test)
+  set_tests_properties(pcie_fetch_plan_test PROPERTIES TIMEOUT 30)
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)

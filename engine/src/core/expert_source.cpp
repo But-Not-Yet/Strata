@@ -5743,12 +5743,33 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
+        int32_t dma_experts[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
-        bool pick[kMaxWindowEntries];
+        bool pick[kMaxWindowEntries] = {};
+        // STRATA_PCIE_USAGE (opt-in): the PCIe share is the layer's most-USED eligible misses - ranked by the learned
+        // per-expert usage, not by their position in routing order.  Independent of adaptive admission (which keeps its
+        // own policy), and Foresight owns its selection, so it stays out of the way.
+        static const bool pcie_usage = [] { const char* v = std::getenv("STRATA_PCIE_USAGE"); return v && std::atoi(v) != 0; }();
+        const bool usage_on = !fetch_on && pcie_usage && m > 0 && m < nmiss && use && d.fs == nullptr;
+        if (usage_on) {
+            int mq[kMaxWindowEntries], nm = 0;
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (!skip_d[q] && e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) &&
+                    d.src->pinned(d.layers, e)) mq[nm++] = q;
+            }
+            std::sort(mq, mq + nm, [&](int a, int b) {
+                const float ua = use[ids[distinct[a]]], ub = use[ids[distinct[b]]];
+                return ua != ub ? ua > ub : a > b;
+            });
+            for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+        }
         if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
@@ -5809,11 +5830,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         ++miss_rank;
                     }
                 } else {
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if (((fetch_on || usage_on) ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
+                            dma_experts[fetches] = e;
                             pcie_i0[fetches] = i0;
                             ++fetches;
                         }
@@ -5913,7 +5935,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
-            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (P.fetch) {   // the copy engine, beside the CPU's work
+                const PcieFetchPlan plan{(uintptr_t) P.staging, (size_t) bb, (size_t) bb,
+                                         (size_t) P.staging_cap, d.layers, d.n_expert,
+                                         P.pcie_mode != 0 ? 0 : fetches, dma_experts, dma_src};
+                P.fetch(P.ctx, plan);   // the arrays are valid only during the synchronous callback
+            }
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

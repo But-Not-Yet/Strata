@@ -1501,6 +1501,35 @@ bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const 
 #endif
 }
 
+// Whether this build and device runs the FP16 product of f16() (beta 0, ldy N) on rocBLAS's hipblasGemmEx - the call
+// STRATA_PF_GU_EXACT reproduces.  The branches of f16() above that call are read in its order; a switch that is on
+// answers false whether or not its kernel would have taken this shape: the guard is a self-disabling fuse, and a
+// wrong "no" only leaves the optimization off, while a wrong "yes" would compare against the wrong bits.
+bool Gemm::f16_on_rocblas(int64_t T, int64_t N, int64_t K) const {
+#if defined(__HIPCC__)
+    if (T <= 0 || N <= 0 || K <= 0 || f16_io_) return false;
+    // 0.2.35: the R9700 dense FP16 kernel (opt-in, gfx1201) runs before every branch below
+    if (T >= 256 && N >= 256 && K >= 64 && (K & 63) == 0 && (N & 127) == 0 &&
+        strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM", false))
+        return false;
+    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
+    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    if (pf_on && T >= pf_min_t) return false;   // S23: strata_pf_gemm_f16 before hipBLASLt
+    if (wmma_on && T >= 16) return false;       // #313: the RDNA3 / RDNA3.5 WMMA GEMM
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (hipblaslt_state_ &&
+        hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, T, N, K, N, 0.0f) >= 0)
+        return false;
+#endif
+    if (rdna2_sgemm_on(N)) return false;        // STRATA_RDNA2_SGEMM: hipblasSgemm on FP32 copies
+    return true;
+#else
+    (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
 void* Gemm::make_f16_handle(void* stream) {
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
@@ -1523,6 +1552,7 @@ void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float*
        "cublasGemmEx(f16_with_handle)");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx(f16_with_handle)");
 }
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;

@@ -6384,19 +6384,33 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
-void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
+void Verifier::fetch_dma(void* ctx, const PcieFetchPlan& plan) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
+    // The plan is the dispatcher's description of this group's uploads: before anything is queued, check that it is
+    // internally consistent and that it names THIS verifier's staging half (a split window moves it per group) with
+    // the capacity the verifier allocated.  A plan that fails this must not release the consumers.
+    if (!plan.valid() ||
+        (plan.count > 0 && (plan.destination != (uintptr_t) v->sink_.staging ||
+                            plan.capacity != (size_t) v->sink_.staging_cap))) {
+        std::fprintf(stderr, "strata DMA: invalid expert fetch plan\n");
+        std::fflush(stderr);
+        v->release_gpu_waits(5000);
+        std::abort();
+    }
+    const int n = plan.count;
+    const size_t bytes = plan.slot_bytes;
+    const uint8_t* const* src = plan.sources;
     if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
     v->copy_used_ = true;
-    uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
+    uint8_t* stage = (uint8_t*) plan.destination;                  // this group's half in a split window
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
     // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
     // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
     // copied.
     const int batch_mode = strata::core::dma_batch_mode();
-    if (batch_mode == 0) {
-        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
+    if (batch_mode == 0 || plan.stride != bytes) {
+        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * plan.stride, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
     } else {
         const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);
         if (copied != cudaSuccess) {

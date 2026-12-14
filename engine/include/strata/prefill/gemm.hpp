@@ -57,6 +57,10 @@ public:
                                 int64_t T, int64_t N, int64_t K);
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
+    /// True when f16(X, W, Y, T, N, K) with beta 0 and ldy N runs rocBLAS's hipblasGemmEx on this build and device:
+    /// no STRATA_PF_GEMM / STRATA_WMMA_GEMM kernel takes it, no FP16-out path, no hipBLASLt solution, no
+    /// STRATA_RDNA2_SGEMM route.  The call STRATA_PF_GU_EXACT reproduces is that one, bit for bit.
+    bool f16_on_rocblas(int64_t T, int64_t N, int64_t K) const;
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
