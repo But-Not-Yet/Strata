@@ -218,6 +218,10 @@ option(STRATA_SWIGLU_SEXP "SwiGLU's exp as the bit-reproducible sexp (needed by 
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
+  add_executable(staging_slot_lease_test src/core/staging_slot_lease_test.cpp)
+  target_include_directories(staging_slot_lease_test PRIVATE include)
+  target_compile_features(staging_slot_lease_test PRIVATE cxx_std_17)
+  add_test(NAME staging_slot_lease_test COMMAND staging_slot_lease_test)
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)

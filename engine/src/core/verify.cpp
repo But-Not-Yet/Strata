@@ -894,6 +894,7 @@ Verifier::~Verifier() {
         slot.compare_exchange_strong(me, nullptr);
     }
     if (cs_) cudaStreamSynchronize(cs_);
+    if (keep_read_ && keep_done_) (void) cudaEventSynchronize(keep_done_);   // the keep reader's last D2D copy
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
@@ -975,6 +976,9 @@ Verifier::~Verifier() {
     if (df_fork_) cudaEventDestroy(df_fork_);
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
+    if (keep_ready_) cudaEventDestroy(keep_ready_);
+    if (keep_done_) cudaEventDestroy(keep_done_);
+    if (keep_arena_) cudaFree(keep_arena_);
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
@@ -5639,6 +5643,47 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+// STRATA_PCIE_KEEP: the serial adaptive tier's device-side snapshots.  A window's DMA callback keeps a bounded prefix
+// of the fixed staging buffer's blobs in a 16-slot arena; a later adapt round whose source is one of those blobs then
+// copies arena->slot on the device instead of pinned->slot over PCIe.  Only a caller that owns the whole window
+// handoff may ask for it (generate.cpp's preconditions), and the arena is read only after the window's graph has
+// drained, so a kept blob is the same bytes the staging buffer held.
+bool Verifier::enable_pcie_keep(size_t bytes, std::string& err) {
+    if (keep_arena_ || !bytes || bytes > (size_t) -1 / kKeepSlots) { err = "verify: invalid PCIe keep capacity"; return false; }
+    const OnDevice on(device_);
+    if (cudaMalloc((void**) &keep_arena_, bytes * kKeepSlots) != cudaSuccess ||
+        cudaEventCreateWithFlags(&keep_ready_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&keep_done_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "verify: PCIe keep allocation/event creation failed"; return false;
+    }
+    keep_stride_ = bytes;
+    keep_entries_.reserve(kKeepSlots);   // no allocation in the running graph's DMA callback
+    return true;
+}
+
+int Verifier::copy_pcie_keep(int64_t layer, int32_t expert, const uint8_t* source,
+                             void* destination, size_t bytes, cudaStream_t stream) {
+    if (keep_failed_) return -1;
+    if (!keep_arena_ || !keep_published_) return 0;
+    const OnDevice on(device_);
+    for (size_t i = 0; i < keep_entries_.size(); ++i) {
+        const auto& e = keep_entries_[i];
+        if (e.generation != keep_generation_ || e.layer != layer || e.expert != expert ||
+            e.source != source || e.bytes != bytes) continue;
+        if (cudaStreamWaitEvent(stream, keep_ready_, 0) != cudaSuccess ||
+            cudaMemcpyAsync(destination, keep_arena_ + i * keep_stride_, bytes,
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaEventRecord(keep_done_, stream) != cudaSuccess) {
+            // An earlier operation may already have been queued without a done event.
+            (void) cudaStreamSynchronize(stream);
+            keep_failed_ = true; keep_published_ = false; return -1;
+        }
+        keep_read_ = true;
+        return 1;
+    }
+    return 0;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     const bool measure = spec_measure_;
@@ -5685,6 +5730,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    if (keep_arena_) {   // a new window: a new generation of kept snapshots (readers of the old one have drained)
+        keep_published_ = false;
+        if (keep_failed_ || keep_generation_ == UINT64_MAX ||
+            (keep_read_ && cudaStreamWaitEvent(copy_, keep_done_, 0) != cudaSuccess)) {
+            keep_failed_ = true; err = "verify: PCIe keep reader fence failed"; return false;
+        }
+        keep_read_ = false;
+        keep_entries_.clear();
+        ++keep_generation_;
+    }
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
@@ -5977,6 +6032,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
+                // The keep snapshots ride the copy stream: an error there must end the window here and not wait for
+                // a flag that the failed callback will never raise.
+                if (keep_arena_ && copy_used_) {
+                    const cudaError_t cq = cudaStreamQuery(copy_);
+                    if (cq != cudaSuccess && cq != cudaErrorNotReady) {
+                        keep_failed_ = true; keep_published_ = false;
+                        (void) release_gpu_waits(5000);
+                        err = std::string("verify: PCIe keep copy: ") + cudaGetErrorString(cq);
+                        return false;
+                    }
+                }
 #if defined(STRATA_VERIFY_HGL)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
 #else
@@ -6114,6 +6180,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);   // the chain is synced: every stage's taps are final
         return true;
     }
+    // A failed DMA may prevent the flag-B callback from running.  Drain the keep copies' stream first, before waiting
+    // for a graph that may need it.
+    if (keep_arena_ && copy_used_) {
+        const cudaError_t cq = cudaStreamSynchronize(copy_);
+        copy_used_ = false;
+        if (cq != cudaSuccess) {
+            keep_failed_ = true; keep_published_ = false;
+            (void) release_gpu_waits(5000);
+            err = std::string("verify: PCIe keep copy: ") + cudaGetErrorString(cq);
+            return false;
+        }
+    }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // #267: a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall
     // watchdog then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no
@@ -6140,8 +6218,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
-        cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+        const cudaError_t copy_result = cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
+        // STRATA_PCIE_KEEP's snapshots are the copy stream's; a failed one must not be read as a kept blob (the
+        // single-stream behaviour without the arena is what every other build keeps).
+        if (copy_result != cudaSuccess && keep_arena_) {
+            keep_failed_ = true; keep_published_ = false;
+            err = std::string("verify: expert copy: ") + cudaGetErrorString(copy_result);
+            return false;
+        }
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
@@ -6289,6 +6374,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     progress_at("decode");
     progress_beat();
+    // run() has synchronized the graph tail and its copy stream successfully: this window's kept snapshots are final.
+    if (keep_arena_ && !keep_failed_) keep_published_ = true;
     return true;
 }
 
@@ -6440,6 +6527,24 @@ void Verifier::fetch_dma(void* ctx, const PcieFetchPlan& plan) {
             std::fflush(stderr);
             v->release_gpu_waits(5000);
             std::abort();
+        }
+    }
+    // STRATA_PCIE_KEEP: snapshot the group's blobs off the staging buffer before flag B lets the graph consume it.
+    // Only the bounded prefix (16 slots) is kept; capacity beyond that is an ordinary adapt miss.
+    if (v->keep_arena_ && !v->keep_failed_) {
+        for (int i = 0; i < n && v->keep_entries_.size() < kKeepSlots; ++i) {
+            const size_t slot = v->keep_entries_.size();
+            if (bytes > v->keep_stride_ ||
+                cudaMemcpyAsync(v->keep_arena_ + slot * v->keep_stride_, stage + (size_t) i * plan.stride,
+                                bytes, cudaMemcpyDeviceToDevice, v->copy_) != cudaSuccess ||
+                cudaEventRecord(v->keep_ready_, v->copy_) != cudaSuccess) {
+                v->keep_failed_ = true;
+                v->keep_published_ = false;
+                std::fprintf(stderr, "strata DMA: PCIe keep snapshot failed\n");
+                v->release_gpu_waits(5000);
+                std::abort();
+            }
+            v->keep_entries_.push_back({plan.layer, plan.experts[i], src[i], bytes, v->keep_generation_});
         }
     }
     v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads

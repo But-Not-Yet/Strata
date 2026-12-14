@@ -7,6 +7,7 @@
 #endif
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
+#include "strata/core/staging_slot_lease.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -1851,6 +1852,27 @@ struct Prefill::Impl {
     bool gu_exact_ok = false;            // HIP, STRATA_PF_GU_EXACT=1: the grouped gate/up reproduced rocBLAS's bits
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    // STRATA_PF_DQ_OVERLAP / STRATA_PF_DOWN_STREAMS (this file's compute lambda): the FP16 dequant runs on a stream of
+    // its own against the same two-slot dequant ring, each slot's bytes leased to one writer and one reader at a time
+    // (staging_slot_lease.hpp), and each slot's down GEMM runs on that slot's own stream beside the next expert's
+    // gate/up.  Every stream and event here is created only when a switch asks for it (init); a failure leaves the
+    // whole set empty and the path single-stream.
+    cudaStream_t dq_stream = nullptr;
+    cudaEvent_t dq_ready[DQ] = {}, dq_free[DQ] = {};
+    // The per-layer fence: dq_stream must not run a layer's dequant before m.cs has queued that layer's inputs.
+    cudaEvent_t dq_fence = nullptr;
+    cudaStream_t down_stream[DQ] = {};
+    cudaEvent_t down_ready[DQ] = {};
+    std::unique_ptr<Gemm> down_gemm[DQ];
+    struct DqLeaseBackend {
+        cudaEvent_t ready = nullptr, done = nullptr;
+        bool wait_done(void* s) { return cudaStreamWaitEvent((cudaStream_t) s, done, 0) == cudaSuccess; }
+        bool record_ready(void* s) { return cudaEventRecord(ready, (cudaStream_t) s) == cudaSuccess; }
+        bool wait_ready(void* s) { return cudaStreamWaitEvent((cudaStream_t) s, ready, 0) == cudaSuccess; }
+        bool record_done(void* s) { return cudaEventRecord(done, (cudaStream_t) s) == cudaSuccess; }
+        bool drain() { return cudaEventSynchronize(done) == cudaSuccess; }
+    } dq_backend[DQ];
+    std::unique_ptr<strata::core::StagingSlotLease<DqLeaseBackend>> dq_lease[DQ];
     // Few-row experts on the FP16 path (fewrows.hpp, STRATA_PF_FEWROWS): fr_xq: the layer's T rows as q8_1 (the grouped
     // kernels' activations); fr_rec: one plan record per expert position of the layer; fr_scr: the grouped kernels' scratch.
     void* fr_xq = nullptr;
@@ -2080,6 +2102,21 @@ void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+    // The dequant and down streams of STRATA_PF_DQ_OVERLAP / STRATA_PF_DOWN_STREAMS: drained before their events and
+    // handles go, and before the dequant ring's buffers are freed below.
+    if (impl_->dq_stream) cudaStreamSynchronize(impl_->dq_stream);
+    for (int i = 0; i < DQ; ++i) {
+        if (impl_->down_stream[i]) cudaStreamSynchronize(impl_->down_stream[i]);
+        impl_->down_gemm[i].reset();
+        if (impl_->down_ready[i]) cudaEventDestroy(impl_->down_ready[i]);
+        if (impl_->down_stream[i]) cudaStreamDestroy(impl_->down_stream[i]);
+    }
+    for (int i = 0; i < DQ; ++i) {
+        if (impl_->dq_ready[i]) cudaEventDestroy(impl_->dq_ready[i]);
+        if (impl_->dq_free[i]) cudaEventDestroy(impl_->dq_free[i]);
+    }
+    if (impl_->dq_fence) cudaEventDestroy(impl_->dq_fence);
+    if (impl_->dq_stream) cudaStreamDestroy(impl_->dq_stream);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->copy2) cudaStreamSynchronize(impl_->copy2);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
@@ -2804,7 +2841,7 @@ static bool gu_exact_probe(Gemm& gemm, int device, cudaStream_t stream, std::str
     float *y = nullptr, *ref = nullptr;
     bool ok = cudaMalloc((void**) &x, rows * K * sizeof(*x)) == cudaSuccess &&
               cudaMalloc((void**) &w, N * K * sizeof(*w)) == cudaSuccess &&
-              cudaMalloc((void**) &y, rows * N * sizeof(*y)) == cudaSuccess &&
+              cudaMalloc((void**) &y, 2 * rows * N * sizeof(*y)) == cudaSuccess &&
               cudaMalloc((void**) &ref, rows * N * sizeof(*ref)) == cudaSuccess;
     if (!ok) fatal = "GU_EXACT probe allocation failed";
     if (ok) {
@@ -2821,7 +2858,11 @@ static bool gu_exact_probe(Gemm& gemm, int device, cudaStream_t stream, std::str
         for (int t : counts) {
             if (!ok) break;
             probe.f16(x, w, ref, t, N, K);
-            GuExactGroup g{}; g.n = 1; g.x[0] = x; g.w[0] = w; g.y[0] = y; g.t[0] = t;
+            // Two members in one launch: STRATA_PF_GU_GROUP batches adjacent expert groups, and the batch must
+            // reproduce each member's own product bit for bit (the second member's output is compared below).
+            GuExactGroup g{}; g.n = 2;
+            g.x[0] = x; g.w[0] = w; g.y[0] = y; g.t[0] = t;
+            g.x[1] = x; g.w[1] = w; g.y[1] = y + rows * N; g.t[1] = t;
             ok = gu_exact_run(g, stream);
             if (!ok) fatal = "GU_EXACT probe launch failed";
             if (ok && cudaStreamSynchronize(stream) != cudaSuccess) { ok = false; fatal = "GU_EXACT probe synchronization failed"; }
@@ -2831,6 +2872,11 @@ static bool gu_exact_probe(Gemm& gemm, int device, cudaStream_t stream, std::str
                      cudaMemcpy(b.data(), ref, b.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
                 if (!ok) fatal = "GU_EXACT probe output copy failed";
                 if (ok) ok = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                if (ok) {   // the grouped member's output, against the same reference
+                    ok = cudaMemcpy(a.data(), y + rows * N, a.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (!ok) fatal = "GU_EXACT grouped probe output copy failed";
+                    if (ok) ok = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                }
             }
         }
     }
@@ -2950,6 +2996,45 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
     m.borrow_spill = m.borrowed && borrow_spill;
+    // STRATA_PF_DQ_OVERLAP=1 / STRATA_PF_DOWN_STREAMS=1 / STRATA_PF_GU_GROUP=1: the FP16 dequant stream and the two
+    // leased slots of the dequant ring.  One switch failing to build its streams fails `init` (the whole set is torn
+    // down first: a half-built set would leave the walk on a path no switch asked for).
+    const char* dq_opt = std::getenv("STRATA_PF_DQ_OVERLAP");
+    const char* down_opt = std::getenv("STRATA_PF_DOWN_STREAMS");
+    const bool down_on = down_opt && down_opt[0] == '1';
+    const char* gu_group_opt = std::getenv("STRATA_PF_GU_GROUP");
+    const bool gu_group_on = gu_group_opt && gu_group_opt[0] == '1';
+    auto drop_dq = [&] {
+        for (int i = 0; i < DQ; ++i) m.dq_lease[i].reset();   // the lease holds the backend's event handles
+        for (int i = 0; i < DQ; ++i) {
+            if (m.down_gemm[i]) m.down_gemm[i].reset();
+            if (m.down_ready[i]) { (void) cudaEventDestroy(m.down_ready[i]); m.down_ready[i] = nullptr; }
+            if (m.down_stream[i]) { (void) cudaStreamDestroy(m.down_stream[i]); m.down_stream[i] = nullptr; }
+        }
+        for (int i = 0; i < DQ; ++i) {
+            if (m.dq_ready[i]) { (void) cudaEventDestroy(m.dq_ready[i]); m.dq_ready[i] = nullptr; }
+            if (m.dq_free[i]) { (void) cudaEventDestroy(m.dq_free[i]); m.dq_free[i] = nullptr; }
+        }
+        if (m.dq_fence) { (void) cudaEventDestroy(m.dq_fence); m.dq_fence = nullptr; }
+        if (m.dq_stream) { (void) cudaStreamDestroy(m.dq_stream); m.dq_stream = nullptr; }
+        (void) cudaGetLastError();
+    };
+#if !defined(STRATA_USE_HIP)
+    if (gu_group_on) { err = "prefill: grouped GU_EXACT requires HIP"; return false; }
+#endif
+    if ((dq_opt && dq_opt[0] == '1') || down_on || gu_group_on) {
+        bool built = cudaStreamCreateWithFlags(&m.dq_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&m.dq_fence, cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; i < DQ; ++i)
+            if (cudaEventCreateWithFlags(&m.dq_ready[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess) built = false;
+        if (!built) { drop_dq(); err = "prefill: dequant overlap stream/events"; return false; }
+        for (int i = 0; i < DQ; ++i) {
+            m.dq_backend[i].ready = m.dq_ready[i];
+            m.dq_backend[i].done = m.dq_free[i];
+            m.dq_lease[i] = std::make_unique<strata::core::StagingSlotLease<Prefill::Impl::DqLeaseBackend>>(m.dq_backend[i]);
+        }
+    }
     bool ok = true;
     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
     for (int i = 0; i < ring_cap(); ++i) {
@@ -3202,6 +3287,26 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.f16_io = prompt_f16();
         m.gemm.set_f16_io(m.f16_io);
         set_act_f16(m.f16_io);
+        // STRATA_PF_DOWN_STREAMS=1: one down-GEMM stream and GEMM handle per dequant slot, so a slot's down product
+        // runs beside the next expert's gate/up on m.cs.  Each handle takes the chunk stream's f16 flag (the same
+        // products as m.gemm's down GEMM: the flag reaches its reader through act_f16).  One failure tears the set
+        // down and fails init.
+        if (down_on) {
+            for (int i = 0; i < DQ; ++i) {
+                std::string derr;
+                if (cudaStreamCreateWithFlags(&m.down_stream[i], cudaStreamNonBlocking) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&m.down_ready[i], cudaEventDisableTiming) != cudaSuccess) {
+                    drop_dq(); err = "prefill: down stream/events"; return false;
+                }
+                m.down_gemm[i] = std::make_unique<Gemm>();
+                if (!m.down_gemm[i]->init(m.down_stream[i], 0, derr)) {
+                    drop_dq();
+                    err = "prefill: the down streams' GEMM (" + derr + ")";
+                    return false;
+                }
+                m.down_gemm[i]->set_f16_io(m.f16_io);
+            }
+        }
         static const bool f16_range = std::getenv("STRATA_F16_RANGE") != nullptr;   // what reaches FP16's range
         if (f16_range) { set_f16_range(true); gemm_set_f16_range(true); }
         // the hyper-connection's xn16 straight as the FP16 the tensor-core GEMM reads (its two readers then skip the
@@ -3218,6 +3323,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             if (!m.gu_exact_ok) std::fprintf(stderr, "strata prefill: STRATA_PF_GU_EXACT disabled: probe or backend guard failed\n");
         }
 #endif
+        if (gu_group_on && !m.gu_exact_ok) {
+            err = "prefill: grouped GU_EXACT requires STRATA_PF_GU_EXACT=1 and its successful device probe";
+            return false;
+        }
     }
     pf_mark("init: GEMM scratch + workspace (Alloc takes so far)", tr_last, o.tr_asked);
     if (!carve(T, &o)) {
@@ -8835,6 +8944,67 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
                         static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
+                        // STRATA_PF_DQ_OVERLAP: dq_stream must be behind m.cs's per-layer setup once, not per expert.
+                        bool dq_layer_fenced = false;
+                        // STRATA_PF_DOWN_STREAMS: which dequant slots ran their down GEMM on their own stream this
+                        // layer (the combine, and the next layer, wait on their done events).
+                        bool down_used[DQ] = {};
+                        // The gate/up's second half: SwiGLU, the rotation, the down GEMM.  One place, because the
+                        // paths that batch several groups (STRATA_PF_GU_GROUP) finish each member through it.
+                        auto finish_gu = [&](int q, int64_t o0, int64_t ne, bool dq_overlap) -> bool {
+                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
+                            // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
+                            // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
+                            // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
+                            // value; the GEMM reads fp16 either way).  An fp32 rotation would need a T*K*640 float
+                            // buffer (~200 MiB at an 8k chunk) or a fused SwiGLU + rotation kernel, for the fallback
+                            // of types and builds without MMQ (the MMQ path rotates fp32 H).  native_expert_parity
+                            // bounds the fp16 rotation against the float one at relative L1 error < 2e-3.  The
+                            // gate/up input (Xs above) is handled the same way.
+                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
+                            pt.mark(kPfGemmD, cs);
+                            // Rows for different experts are disjoint.  Each side GEMM owns its handle and workspace,
+                            // and the lease's done event follows its read.
+                            const bool down_side = dq_overlap && m.down_gemm[q] != nullptr;
+                            cudaStream_t down_cs = down_side ? m.down_stream[q] : m.cs;
+                            if (down_side) {
+                                if (cudaEventRecord(m.down_ready[q], m.cs) != cudaSuccess ||
+                                    cudaStreamWaitEvent(down_cs, m.down_ready[q], 0) != cudaSuccess) {
+                                    err = "prefill: down producer wait failed"; return false;
+                                }
+                                m.down_gemm[q]->f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
+                                down_used[q] = true;
+                            } else {
+                                m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
+                            }
+                            if (down_side && cudaPeekAtLastError() != cudaSuccess) {
+                                err = "prefill: down GEMM submission failed"; return false;
+                            }
+                            // The dequant ring's slot is free once its reader (this down GEMM) has run.
+                            if (m.dq_stream && !m.dq_lease[q]->end_read(down_cs)) {
+                                err = "prefill: dequant slot completion lease failed"; return false;
+                            }
+                            return true;
+                        };
+#ifdef STRATA_USE_HIP
+                        // STRATA_PF_GU_GROUP=1: adjacent expert groups' gate/up in one launch (DQ at a time; still
+                        // the bit-exact chain, gu_exact.hpp).  It needs the grouped probe's answer, the dequant
+                        // stream's ring (the members' weights live a slot each), and the plain per-expert FP16 tail:
+                        // every grouped or fused branch above returns before that tail.
+                        static const bool gu_group_requested = [] {
+                            const char* v = std::getenv("STRATA_PF_GU_GROUP"); return v && v[0] == '1';
+                        }();
+                        bool gu_group = gu_group_requested && m.gu_exact_ok && m.dq_stream &&
+                            !ws_layer && !stream_all && !group_resident && !use_mmq && !fz_staged && !i8_l &&
+                            !fr_env && lay.native && !had_gu && !had_d && N == 2560 && kFF2 == 1280;
+                        for (size_t gj = 0; gu_group && gj < order.size(); ++gj) {
+                            const int64_t nr = m.cnt[(size_t) order[gj]];
+                            gu_group = nr >= kGuExactMinT && nr <= kGuExactMaxT && m.gemm.f16_on_rocblas(nr, kFF2, N);
+                        }
+                        GuExactGroup gu_batch{};
+                        int gu_q[DQ] = {};
+                        int64_t gu_o[DQ] = {}, gu_n[DQ] = {};
+#endif
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -9138,22 +9308,74 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             const int q = (int) (j % DQ);
+                            // STRATA_PF_DQ_OVERLAP: the FP16 dequant on a stream of its own, against the same
+                            // two-slot ring.  Restricted to the per-layer staging walk, whose copied[slot] event
+                            // covers exactly this input's transfer (the streamed walk's sparse copied events do not
+                            // belong to one entry).
+                            const bool dq_overlap = m.dq_stream && !stream_all && !group_resident && lay.native;
+                            cudaStream_t dq_cs = dq_overlap ? m.dq_stream : m.cs;
+                            if (dq_overlap && !dq_layer_fenced) {
+                                if (cudaEventRecord(m.dq_fence, m.cs) != cudaSuccess ||
+                                    cudaStreamWaitEvent(dq_cs, m.dq_fence, 0) != cudaSuccess) {
+                                    err = "prefill: dequant layer fence failed"; return false;
+                                }
+                                dq_layer_fenced = true;
+                            }
+                            if (dq_overlap && slot >= 0 && cudaStreamWaitEvent(dq_cs, m.copied[slot], 0) != cudaSuccess) {
+                                err = "prefill: dequant input wait failed"; return false;
+                            }
+                            if (m.dq_stream) {   // one writer and one reader of this slot at a time
+                                const strata::core::StagingIdentity id{m.device, &m, &lay, m.dq_gu[q],
+                                                                       (size_t) q, l, e, 0};
+                                if (!m.dq_lease[q]->begin_write(dq_cs, id)) {
+                                    err = "prefill: dequant slot write lease failed"; return false;
+                                }
+                            }
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
                                 constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs,
+                                                                   m.dq_gu[q], dq_cs,
                                                                    (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], dq_cs,
                                                                 (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                            // The staged input is free once the dequant has read it: the event goes on the stream
+                            // that ran the dequant, not on m.cs.
+                            if (dq_overlap && slot >= 0) {
+                                if (cudaEventRecord(m.used[slot], dq_cs) != cudaSuccess) {
+                                    err = "prefill: dequant input release failed"; return false;
+                                }
+                                m.used_of[slot] = slot;
+                            } else if (!dq_overlap && slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                            if (m.dq_stream) {
+                                const bool submitted = cudaPeekAtLastError() == cudaSuccess;
+                                if (!m.dq_lease[q]->publish(dq_cs, submitted) ||
+                                    !m.dq_lease[q]->identity() ||
+                                    !m.dq_lease[q]->begin_read(m.cs, *m.dq_lease[q]->identity())) {
+                                    err = "prefill: dequant slot publish/read lease failed"; return false;
+                                }
+                            }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
 #ifdef STRATA_USE_HIP
+                            if (gu_group) {   // DQ members, one launch
+                                const int gi = gu_batch.n++;
+                                gu_batch.x[gi] = m.Xs + o0 * N;
+                                gu_batch.w[gi] = m.dq_gu[q];
+                                gu_batch.y[gi] = m.GU + o0 * kFF2;
+                                gu_batch.t[gi] = (int) ne;
+                                gu_q[gi] = q; gu_o[gi] = o0; gu_n[gi] = ne;
+                                if (gu_batch.n < DQ && j + 1 < order.size()) return true;
+                                if (!gu_exact_run(gu_batch, m.cs)) { err = "prefill: grouped GU_EXACT launch failed"; return false; }
+                                for (int gi2 = 0; gi2 < gu_batch.n; ++gi2)
+                                    if (!finish_gu(gu_q[gi2], gu_o[gi2], gu_n[gi2], dq_overlap)) return false;
+                                gu_batch.n = 0;
+                                return true;
+                            }
                             // STRATA_PF_GU_EXACT: one launch computes the gate/up product in rocBLAS's own FMA order
                             // (probed at start-up); the per-expert f16 GEMM below is that path's other bits.
                             if (m.gu_exact_ok && !had_gu && !had_d && N == 2560 && kFF2 == 1280 &&
@@ -9164,19 +9386,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else
 #endif
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
-                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
-                            // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
-                            // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
-                            // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
-                            // value; the GEMM reads fp16 either way).  An fp32 rotation would need a T*K*640 float
-                            // buffer (~200 MiB at an 8k chunk) or a fused SwiGLU + rotation kernel, for the fallback
-                            // of types and builds without MMQ (the MMQ path rotates fp32 H).  native_expert_parity
-                            // bounds the fp16 rotation against the float one at relative L1 error < 2e-3.  The
-                            // gate/up input (Xs above) is handled the same way.
-                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
-                            pt.mark(kPfGemmD, cs);
-                            m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
-                            return true;
+                            return finish_gu(q, o0, ne, dq_overlap);
                         };
 #if defined(STRATA_USE_HIP)
                         auto try_ex_mstream = [&](bool check_stage_of) -> bool {
@@ -9367,6 +9577,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                             }
                         }
+                        // The combine and later layers may consume every expert's rows (and the dequant ring's
+                        // slots are only free once their down GEMM has run, below the lease's own use).
+                        for (int i = 0; i < DQ; ++i)
+                            if (down_used[i] && cudaStreamWaitEvent(m.cs, m.dq_free[i], 0) != cudaSuccess) {
+                                err = "prefill: down consumer join failed"; return false;
+                            }
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)

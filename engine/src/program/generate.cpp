@@ -52,6 +52,7 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
+#include "strata/program/planner_capacity.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -11830,6 +11831,12 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
+    // STRATA_PLANNER_EXPECT_SLOTS / _BYTES (planner_capacity.hpp): a calibration's own capacity self-check.  Both
+    // unset (every run that does not ask): nothing here.  A partial or malformed pair fails closed.
+    if (!strata::program::planner_capacity::matches_env(xcache.slots(), xcache.bytes(), g.n_layers, g.n_expert)) {
+        std::fprintf(stderr, "strata planner: actual expert cache capacity does not match calibration; refusing start\n");
+        return 1;
+    }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
@@ -18401,6 +18408,25 @@ int main(int argc, char** argv) {
         // STRATA_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
+        // STRATA_PCIE_KEEP=1: the adaptive tier's blobs are kept on the device for one window (Verifier's 16-slot
+        // arena), so a later adapt round whose blob the window already held copies device->slot instead of pinned->slot
+        // over PCIe.  It needs the serial single-device DMA decode the feature was built on: a batched or asynchronous
+        // tier, a peer device, a pipeline or an admission writes or reads the staging buffer on its own schedule.
+        const bool pcie_keep_requested = [] {
+            const char* v = std::getenv("STRATA_PCIE_KEEP"); return v && std::atoi(v) != 0;
+        }();
+        const bool pcie_keep = pcie_keep_requested && serial_windows && stages.empty() &&
+            o.batch <= 0 && o.peer_device < 0 && !remote_opt && !multi_gpu &&
+            !o.adapt_async && !o.adapt_async_self && o.pipeline_windows <= 0 && o.pcie_mode == "dma" &&
+            strata::core::dma_batch_mode() == 0 && !aov && !drive.d.fetch_admit;
+        if (pcie_keep_requested && !pcie_keep) {
+            std::fprintf(stderr, "strata serve: STRATA_PCIE_KEEP requires serial single-device DMA decode, synchronous tier, "
+                                 "and no peer, batch, overlap or fetch admission\n");
+            return 1;
+        }
+        if (pcie_keep && !ver.enable_pcie_keep(strata::kernels::cpu::expert_layout().max_blob, err)) {
+            std::fprintf(stderr, "strata serve: %s\n", err.c_str()); return 1;
+        }
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
@@ -18744,10 +18770,15 @@ int main(int argc, char** argv) {
                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
                     continue;
                 }
-                if (slot < 0 || b == nullptr ||
-                    adapt_copy_h2d(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                                   (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                   gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
+                // STRATA_PCIE_KEEP: a blob the last window already put in the keep arena comes from there (D2D);
+                // anything else, and every run without the arena, is the pinned->device upload it always was.
+                const size_t copy_bytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                const int kept = pcie_keep && slot >= 0 && b != nullptr
+                    ? ver.copy_pcie_keep(s.layer, s.in, b, gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot),
+                                         copy_bytes, gs ? gs->adapt_stream : adapt_stream) : 0;
+                if (slot < 0 || b == nullptr || kept < 0 ||
+                    (kept == 0 && adapt_copy_h2d(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
+                                                 copy_bytes, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess)) {
                     std::fprintf(stderr, "strata serve: adaptive swap copy failed (layer %d, slot %d, pinned %d): %s\n",
                                  (int) s.layer, (int) slot, pin_live.empty() ? 0 : 1, cudaGetErrorString(cudaGetLastError()));
                     return false;
@@ -19740,6 +19771,10 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        if (!strata::program::planner_capacity::matches_env(xcache.slots(), xcache.bytes(), g.n_layers, g.n_expert)) {
+            std::fprintf(stderr, "strata planner: expert cache capacity changed before READY; refusing start\n");
+            return 1;
+        }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;

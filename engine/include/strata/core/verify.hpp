@@ -105,6 +105,12 @@ struct VerifyHits {
 
 class Verifier {
 public:
+    /// STRATA_PCIE_KEEP: one-window device-side snapshots for the serial adaptive tier.  The caller owns the CPU
+    /// thread handoff and must join the reader before the next run().  slot_bytes: the largest expert blob.
+    bool enable_pcie_keep(size_t slot_bytes, std::string& err);
+    /// 1 copied, 0 absent, -1 GPU error.  The source pointer identifies the arena the blob came from.
+    int copy_pcie_keep(int64_t layer, int32_t expert, const uint8_t* source,
+                       void* destination, size_t bytes, cudaStream_t stream);
     Verifier() = default;
     ~Verifier();
     Verifier(const Verifier&) = delete;
@@ -575,6 +581,14 @@ public:
 
 private:
     const GreenPartition* green_ = nullptr;
+    struct KeepEntry { int64_t layer; int32_t expert; const uint8_t* source; size_t bytes; uint64_t generation; };
+    static constexpr size_t kKeepSlots = 16;
+    uint8_t* keep_arena_ = nullptr;
+    size_t keep_stride_ = 0;
+    cudaEvent_t keep_ready_ = nullptr, keep_done_ = nullptr;
+    std::vector<KeepEntry> keep_entries_;
+    uint64_t keep_generation_ = 0;
+    bool keep_published_ = false, keep_read_ = false, keep_failed_ = false;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
