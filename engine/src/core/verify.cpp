@@ -4203,8 +4203,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            const bool is_q4s_layer = false;   // no Q4S in this build (STRATA_HAVE_Q4S): the layer test, and the shared-expert guard, are vacuous
 #endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            // Carnelian 5c573dd23 (fork): opt in to sharing the QFUSE q8_1 image with the FORKED shared expert, so it
+            // does not re-quantize the same rows on its own stream. The fork reads the image q8_ffn already wrote on cs
+            // before ev_fork_; a Hadamard-folded layer rewrites it from the rotated rows (post(), below), and a Q4S
+            // layer's experts take FWHT-128 floats in nat_xr_ (not this image), so neither may reuse it.
+            static const bool sh_qdedup = [] {
+                const char* v = std::getenv("STRATA_SH_QDEDUP");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            const bool sh_q8_ready = sh_fork && sh_qdedup && q8_ffn &&
+                                     strata::kernels::cpu::expert_layout().native &&
+                                     (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                                     !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
+                                     !is_q4s_layer;
             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
@@ -4235,7 +4249,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    (qdedup || sh_reuse_q8) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    (qdedup || sh_q8_ready || sh_reuse_q8) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
 #ifdef STRATA_Q4_OPT   // (lfuse_on is true for n == 1 on this shape; the gate / up pair bit stays n > 1)
 #define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0)
 #else

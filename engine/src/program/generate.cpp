@@ -3814,7 +3814,13 @@ static void prime_hw_queues() {
         return;
 #else
         cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
+        const bool prime_arch = cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                                (strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)
+#if defined(STRATA_Q4_OPT)
+                                 || strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)   // q4_lite (gfx1100): the same MES queue placement
+#endif
+                                );
+        if (!prime_arch) {
             (void) cudaGetLastError();
             return;
         }

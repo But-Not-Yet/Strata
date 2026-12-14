@@ -3019,6 +3019,25 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 #if defined(STRATA_Q4_OPT)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.
 // t1 and w64 kernels use zero __match_any_sync and work identically (0-ULP) on HIP gfx1201 (R9700)!
+#if defined(__HIPCC__)
+// HIP wave32 has no __match_any_sync: "every lane holding my value" is the AND of one __ballot (or its complement)
+// per bit.  `v` must fit in BITS bits; every caller masks the result with the active-lane mask, so an inactive
+// lane's sentinel (-2 - lane) never joins a group.
+__device__ __forceinline__ bool strata_any_32(bool pred) { return __any(pred) != 0; }
+template <int BITS>
+__device__ __forceinline__ unsigned strata_match_any_bits(unsigned v) {
+    unsigned m = 0xffffffffu;
+#pragma unroll
+    for (int b = 0; b < BITS; ++b) {
+        const bool bit = ((v >> b) & 1u) != 0u;
+        const unsigned bal = (unsigned) __ballot_sync(0xffffffffu, bit);
+        m &= bit ? bal : ~bal;
+    }
+    return m;
+}
+#else
+__device__ __forceinline__ bool strata_any_32(bool pred) { return __any_sync(0xffffffffu, pred) != 0; }
+#endif
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -3082,11 +3101,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int lane = threadIdx.x;
     const int32_t eid = topk_256x8_warp(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
-#if defined(__HIPCC__)
-    if (__any(lane < 8 && slot < 0)) {
-#else
-    if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
-#endif
+    if (strata_any_32(lane < 8 && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -3115,8 +3130,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     }
 }
 
-#if !defined(__HIPCC__)
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync (or the HIP wave32 ballot form)
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
     const int32_t* res_, const uint8_t* cache_base,
@@ -3140,7 +3154,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const int n = n_tok * 8;
     const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (strata_any_32(lane < n && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -3156,7 +3170,11 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+#if defined(__HIPCC__)
+    const unsigned match = strata_match_any_bits<8>((unsigned) eid) & active;
+#else
     const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+#endif
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -3306,7 +3324,6 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     }
 }
 
-#endif  // !defined(__HIPCC__) for m4/m8
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
@@ -3731,8 +3748,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
 #endif
 
 
-#if !defined(__HIPCC__)
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync (or the HIP wave32 ballot form)
 __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
@@ -3743,7 +3759,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     const int lane = threadIdx.x;
     const int32_t eid = (lane < n) ? ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (strata_any_32(lane < n && slot < 0)) {
         if (lane == 0) {
             if (skip != nullptr) *skip = 0;
             else {
@@ -3780,9 +3796,13 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         return;
     }
 
-    // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
+    // T == 2..4 (n <= 32): warp-level grouping (one __match_any_sync on CUDA, one ballot per bit on HIP), zero shared memory, no barriers!
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+#if defined(__HIPCC__)
+    const unsigned match = strata_match_any_bits<10>((unsigned) eid) & active;
+#else
     const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+#endif
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -3827,6 +3847,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 volatile uint32_t*) {}
 #endif
 
+#if !defined(__HIPCC__)
 // Opt-in single-launch 65-CTA 0-ULP fused router GEMV (+ aux CTA) + top-8 (+ optional all-resident plan)
 // for q4_lite (N=2048, NE=256, K=8, NT in {1, 5, 6, 7, 8}; STRATA_ROUTER_FUSED=1).
 // - R=4 rows/CTA -> 64 router CTAs + 1 aux CTA = 65 CTAs (64 if w_aux == nullptr); 4x less X L2 traffic.
@@ -4178,7 +4199,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err; (void) ctr_;
 #endif
 }
-#endif   // !__HIPCC__ for resident_plan_warp_kernel and router_gemv_and_plan_256x8_kernel
+#endif   // !__HIPCC__: the router_gemv kernels are CUDA-only
 #endif   // STRATA_Q4_OPT
 
 template <int NT>
@@ -4442,8 +4463,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#if defined(STRATA_Q4_OPT)
+        if (n_entries <= 32 && n_expert <= 1024 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+ / HIP wave32, q4_lite)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -4890,13 +4911,19 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     check("router_gemv_and_plan_256x8");
     return true;
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 (t1 + w64 LPT) on R9700 only; the router_gemv kernels are CUDA-only
+#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 (t1 + w64/vsort on R9700; t1/m4/m8/w64 on q4_opt wave32); router_gemv kernels stay CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
-    return strata::core::r9700_q4_active() &&
-           strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+    if (strata::core::r9700_q4_active())
+        return strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+    // q4_lite (gfx11, wave32): one ballot per bit is the wave-wide __match_any_sync
+    if (!strata::core::q4_opt_enabled()) return false;
+    int dev = 0, warp_size = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&warp_size, cudaDevAttrWarpSize, dev) != cudaSuccess) return false;
+    return warp_size == 32;
 #else
     return false;
 #endif
@@ -4910,7 +4937,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     if (n_tok == 1) {
         route_and_plan_256x8_t1_kernel<<<dim3(1), dim3(32), 0, st>>>(
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
-    } else {
+    } else if (strata::core::r9700_q4_active()) {
         static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
         if (vsort_mode > 0 && n_tok <= 64) {
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
@@ -4919,6 +4946,20 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
             route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
+    } else if (n_tok <= 4) {
+        route_and_plan_256x8_m4_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x8_m8_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+#if STRATA_VERIFY_MAX_T > 64
+    } else if (n_tok > 64) {
+        route_and_plan_256x8_w128_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+#endif
+    } else {
+        route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     }
     check("route_and_plan_256x8");
 #else
