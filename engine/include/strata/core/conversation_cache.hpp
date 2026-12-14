@@ -78,6 +78,32 @@ struct ConversationCheckpoint {
     }
 };
 
+/// A failed cache mount falls back instead of ending the engine (a cache is a recomputable intermediate): the deepest
+/// checkpoint that is still a prefix of this prompt - its tokens and the pictures below them - and shallower than
+/// `failed_at`.  0 when there is none, and the caller then reads the prompt from token 0.  The last prompt token is
+/// always the first verify window, so a mount covers at most prompt.size() - 1 tokens (B-F3).  Policy only, no device:
+/// the fallback order is checked on the host (conversation_cache_test).
+template<class Token>
+int64_t conversation_restore_fallback(const std::vector<ConversationCheckpoint>& checkpoints,
+                                      const std::vector<Token>& prompt,
+                                      const std::vector<ConversationImageKey>& images, int64_t failed_at) {
+    const int64_t cap = (int64_t) prompt.size() - 1;
+    int64_t best = 0;
+    for (const ConversationCheckpoint& c : checkpoints) {
+        const int64_t L = (int64_t) c.ids.size();
+        if (L < 1 || L >= failed_at || L > cap || L <= best) continue;
+        if (!std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) continue;
+        size_t j = 0;
+        bool ok = true;
+        for (const ConversationImageKey& image : images) {
+            if (image.start >= L) continue;
+            if (j == c.imgs.size() || !(c.imgs[j++] == image)) { ok = false; break; }
+        }
+        if (ok && j == c.imgs.size()) best = L;
+    }
+    return best;
+}
+
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
 struct ConversationKv {

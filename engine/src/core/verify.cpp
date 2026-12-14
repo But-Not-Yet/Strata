@@ -6405,12 +6405,20 @@ void Verifier::fetch_dma(void* ctx, const PcieFetchPlan& plan) {
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) plan.destination;                  // this group's half in a split window
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
-    // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
-    // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
-    // copied.
+    // the usual loop. Any upload submission failure stops the engine: flag B must not release consumers to
+    // expert weights that were never copied.
     const int batch_mode = strata::core::dma_batch_mode();
     if (batch_mode == 0 || plan.stride != bytes) {
-        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * plan.stride, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
+        for (int i = 0; i < n; ++i) {
+            const cudaError_t copied = cudaMemcpyAsync(stage + (size_t) i * plan.stride, src[i], bytes,
+                                                        cudaMemcpyHostToDevice, v->copy_);
+            if (copied != cudaSuccess) {
+                std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
+                std::fflush(stderr);
+                v->release_gpu_waits(5000);
+                std::abort();
+            }
+        }
     } else {
         const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);
         if (copied != cudaSuccess) {

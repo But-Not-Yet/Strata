@@ -1298,5 +1298,31 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    {   // P1: a failed cache restore falls back instead of ending the engine - the deepest earlier checkpoint that is
+        // still a prefix of this prompt, else token 0 and the prompt is read again.  The order is device-free policy.
+        ConversationCheckpoint a, b, at_failure, foreign;
+        a.ids = {1, 2, 3};
+        b.ids = {1, 2, 3, 4, 5};
+        at_failure.ids = {1, 2, 3, 4, 5, 6};   // the failed mount's own depth: never its own fallback
+        foreign.ids = {1, 2, 9};               // not this prompt's prefix
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7};
+        const std::vector<ConversationCheckpoint> chain{a, b, at_failure, foreign};
+        check(conversation_restore_fallback(chain, prompt, {}, 6) == 5,
+              "the deepest earlier checkpoint that is a prefix of the prompt is the fallback");
+        check(conversation_restore_fallback(chain, prompt, {}, 5) == 3, "the next one down when that depth failed");
+        check(conversation_restore_fallback(chain, prompt, {}, 4) == 3, "and the one below it");
+        check(conversation_restore_fallback(chain, prompt, {}, 3) == 0,
+              "no checkpoint below the failure: token 0, the prompt is read again");
+        check(conversation_restore_fallback(chain, std::vector<int32_t>{1, 2, 3, 4}, {}, 6) == 3,
+              "the last prompt token is never a mount point (B-F3)");
+        ConversationCheckpoint pictured;
+        pictured.ids = {1, 2, 3, 4, 5};
+        pictured.imgs = {{1, 77}};
+        const std::vector<ConversationCheckpoint> one{pictured};
+        check(conversation_restore_fallback(one, prompt, {}, 6) == 0,
+              "a checkpoint whose picture the prompt does not carry is not a fallback");
+        check(conversation_restore_fallback(one, prompt, {{1, 77}}, 6) == 5,
+              "the same checkpoint serves when the prompt carries that picture");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

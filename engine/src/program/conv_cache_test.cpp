@@ -14,6 +14,7 @@
 //      newest point stays, as before);
 //   5. the policy is pure: the same stamps, the same victim.
 #include "strata/program/conv_cache.hpp"
+#include "strata/program/checkpoint_parts.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -183,6 +184,28 @@ int main() {
         check(!rewind_keep(slot_live.data(), 5000, slot_prompt.data(), 4500, 4096), "the slot's tokens differ below the resume: parks");
         check(!rewind_keep(live.data(), 200, prompt.data(), 200, 4096), "resume at the end: parked (strict bound)");
         check(!rewind_keep(live.data(), 0, prompt.data(), 0, 4096), "empty live session: never skips");
+    }
+    {
+        // A layer split publishes a checkpoint only when every part is at the same prompt prefix and its running
+        // state matches its session: one missing, misplaced or incompatible part fails the whole set closed.
+        struct Part { std::vector<int32_t> ids; bool geometry; };
+        const std::vector<int64_t> prompt{10, 20, 30, 40};
+        std::vector<Part> parts{{{10, 20, 30}, true}, {{10, 20, 30}, true}};
+        auto valid = [](size_t, const Part& p) { return p.geometry; };
+        auto matches = [&](size_t count, int64_t pos) {
+            return strata::program::checkpoint_parts_match(parts, count, prompt, pos, valid);
+        };
+        check(matches(2, 3), "complete parts at the same prefix pass");
+        check(!matches(3, 3), "missing stage fails closed");
+        check(!matches(2, 5) && !matches(2, 0), "invalid position fails closed");
+        parts[1].ids[1] = 99;
+        check(!matches(2, 3), "different prompt prefix fails closed");
+        parts[1].ids[1] = 20;
+        parts[1].ids.pop_back();
+        check(!matches(2, 3), "different checkpoint position fails closed");
+        parts[1].ids.push_back(30);
+        parts[1].geometry = false;
+        check(!matches(2, 3), "invalid running-state geometry fails closed");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

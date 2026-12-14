@@ -151,6 +151,7 @@
 #include "strata/program/cuda_stack.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/program/checkpoint_parts.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -17652,7 +17653,21 @@ int main(int argc, char** argv) {
             c.ids.assign(cur.begin(), cur.begin() + L);
             c.imgs = imgs_below(req_imgs, L);
             if (parts != nullptr) {
-                if (parts->size() != stages.size() + 1) return false;
+                // A layer split's checkpoint is the stages' parts collected at the same position.  Publish it only
+                // when every part carries this prompt's prefix and its running state matches its own session's
+                // geometry: a part from another position, or one whose payload does not fit its stage, would be
+                // restored over the wrong cells (b7ee, checkpoint_parts.hpp).
+                std::string why;
+                const bool valid = strata::program::checkpoint_parts_match(
+                    *parts, stages.size() + 1, cur, L, [&](size_t i, const ConvCheckpoint& part) {
+                        const auto& session = i == 0 ? ss : stages[i - 1]->ss;
+                        return strata::core::conversation_checkpoint_validate(part, session, g, why);
+                    });
+                if (!valid) {
+                    std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: incomplete or mismatched parts%s%s\n",
+                                 (long long) L, why.empty() ? "" : ": ", why.c_str());
+                    return true;
+                }
                 c.gdn = std::move((*parts)[0].gdn);
                 c.dev_tag = (*parts)[0].dev_tag;
                 c.ple = std::move((*parts)[0].ple);
@@ -24677,6 +24692,40 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
+            // A cache restore that fails must not end the engine: a cache is a recomputable intermediate, so the
+            // session is reset and this prompt is read from token 0 (resume == 0) instead of decoding from a
+            // half-restored one.  Only an unwell device ends the process (#3350's rule: a sticky CUDA error poisons
+            // the context for every later request, so there is nothing left to recompute into).
+            auto recover_from_failed_restore = [&](const char* what) -> bool {
+                if (!checkpoint_failure_is_survivable()) return false;
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+                cudaStreamSynchronize(main_stream);
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
+                    cudaStreamSynchronize(st->stream);
+                }
+                if (use_mtp) {
+                    // The drafter's K/V may hold the incoming conversation half written: conversation_snapshot_restore
+                    // writes `*draft` (mtp.kv_state()) before the running state, so a restore that fails after that
+                    // point leaves draft cells behind, and a read from token 0 does not necessarily rewrite every
+                    // cell a later decode reads.  Zero it with the main sessions so nothing stale survives the reset.
+                    const strata::core::OnDevice on_mtp(mtp.device());
+                    strata::core::qsa_state_zero(mtp.kv_state_rw(), draft_geometry, nullptr);
+                    cudaDeviceSynchronize();
+                }
+                live.clear();
+                live_imgs.clear();
+                checks.clear();
+                resume = 0;
+                from_live = false;
+                resume_plan = {};
+                resume_plan_at = -1;
+                resume_plan_end = -1;
+                std::fprintf(stderr, "strata serve: %s; the session was reset and this prompt is read from token 0 "
+                                     "(a cache restore may fail, it must not stop the engine)\n", what);
+                return true;
+            };
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
@@ -25545,10 +25594,15 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
-                    // validated above and guarded while parking: a failure here is fatal, as for a whole restore
-                    std::printf("ERR restoring a borrowed conversation prefix: %s\n",
-                                err.empty() ? "gone" : err.c_str());
-                    return 1;
+                    // A cache restore that fails is not fatal (the cache is recomputable): the session is reset and
+                    // this prompt is read from token 0.  Only an unwell device ends the engine.
+                    if (!recover_from_failed_restore("restoring a borrowed conversation prefix failed")) {
+                        std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+                                    err.empty() ? "gone" : err.c_str());
+                        return 1;
+                    }
+                    borrow = false;
+                    goto restore_fallback_done;
                 }
                 // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
                 // parked.tokens is mounted below, as for any checkpoint resume)
@@ -25602,10 +25656,16 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
+                    // Prevalidated above, so this is a cache failure, not a device one: reset the session and read the
+                    // prompt from token 0 instead of decoding from a partially restored session.  Only an unwell
+                    // device ends the engine.
+                    if (!recover_from_failed_restore("restoring the parked conversation failed")) {
+                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                        return 1;
+                    }
+                    incoming.reset();
+                    err.clear();
+                    goto restore_fallback_done;   // (no stage parts to restore: the image is gone)
                 }
                 bool incoming_skv_oom = false;
                 for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
@@ -25617,9 +25677,14 @@ int main(int argc, char** argv) {
                             incoming_skv_oom = true;
                             break;
                         }
-                        std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
-                                    err.c_str());
-                        return 1;
+                        // (as above: a failed cache restore resets the session, only an unwell device ends it)
+                        if (!recover_from_failed_restore("restoring a parked conversation's later stage failed")) {
+                            std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
+                                        err.c_str());
+                            return 1;
+                        }
+                        incoming.reset();
+                        goto restore_fallback_done;
                     }
                     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
                 }
@@ -25679,6 +25744,7 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
+        restore_fallback_done:   // (a failed cache restore reset the session above: read from token 0)
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
 #else
@@ -25778,17 +25844,77 @@ int main(int argc, char** argv) {
                     reread_to = resume;
                     std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
-                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
-                           [&] {
-                               for (size_t i = 0; i < stages.size(); ++i) {
-                                   const strata::core::OnDevice on(stages[i]->dev);
-                                   if (!checkpoint_restore(c->stage_parts[i], stages[i]->ss, g)) return true;
-                               }
-                               return false;
-                           }()) {
-                    std::printf("ERR restoring a conversation checkpoint failed\n");
-                    return 1;
                 } else {
+                    // Mount one checkpoint of the chain: its running state and every stage's part.  The caller's
+                    // positional cells below it are already the ones it describes.
+                    auto mount_checkpoint = [&](const ConvCheckpoint& k) -> bool {
+                        if (!checkpoint_restore(k, ss, g)) {
+                            std::fprintf(stderr, "strata serve: checkpoint restore: stage 0 failed\n");
+                            return false;
+                        }
+                        if (k.stage_parts.size() != stages.size()) {
+                            std::fprintf(stderr, "strata serve: checkpoint restore: expected %zu later stages, got %zu\n",
+                                         stages.size(), k.stage_parts.size());
+                            return false;
+                        }
+                        for (size_t i = 0; i < stages.size(); ++i) {
+                            const strata::core::OnDevice on(stages[i]->dev);
+                            if (!checkpoint_restore(k.stage_parts[i], stages[i]->ss, g)) {
+                                std::fprintf(stderr, "strata serve: checkpoint restore: stage %zu failed\n", i + 1);
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    bool restored = true;
+                    if (c == nullptr) {
+                        std::fprintf(stderr, "strata serve: checkpoint restore: no checkpoint at %lld\n", (long long) resume);
+                        restored = false;
+                    } else if (!mount_checkpoint(*c)) {
+                        restored = false;
+                    }
+                    if (!restored) {
+                        // A failed mount is a cache failure, not a reason to end the engine: the deepest earlier
+                        // checkpoint that is still a prefix of this prompt is mounted instead, and when the chain
+                        // holds none, the session is reset and the prompt read from token 0.  Only an unwell device
+                        // ends the process (its context is poisoned for every later request).
+                        if (!checkpoint_failure_is_survivable()) {
+                            std::printf("ERR restoring a conversation checkpoint failed\n");
+                            return 1;
+                        }
+                        bool fell_back = false;
+                        for (int64_t limit = resume;;) {
+                            const int64_t at = strata::core::conversation_restore_fallback(checks, ids, req_imgs, limit);
+                            if (at <= 0) break;
+                            ConvCheckpoint* k = nullptr;
+                            for (ConvCheckpoint& x : checks)
+                                if ((int64_t) x.ids.size() == at) { k = &x; break; }
+                            if (k != nullptr && mount_checkpoint(*k)) {
+                                k->used = ++check_clock;
+                                resume = at;
+                                lent = false;      // (what was mounted is the chain's, not a slot's)
+                                lent_slot = -1;
+                                fell_back = true;
+                                std::fprintf(stderr, "strata serve: checkpoint restore: fell back to the checkpoint at "
+                                                     "%lld tokens; this prompt is read from there\n", (long long) at);
+                                break;
+                            }
+                            limit = at;   // (this one does not mount either: try the next shallower)
+                        }
+                        if (fell_back) {
+                            // every cell past the new start is rewritten by this request
+                            if (ckpt_pool.on())
+                                ckpt_pool.erase_if(checks, off_path);
+                            else
+                                checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
+                        } else if (!recover_from_failed_restore("restoring a conversation checkpoint failed")) {
+                            std::printf("ERR restoring a conversation checkpoint failed\n");
+                            return 1;
+                        } else {
+                            lent = false;      // (nothing was mounted: no slot checkpoint moves into the chain)
+                            lent_slot = -1;
+                        }
+                    }
                     if (ss.shared_kv) strata::core::shared_kv_truncate(ss, resume, main_cs);
                     for (size_t i = 0; i < stages.size(); ++i)
                         if (stages[i]->ss.shared_kv) strata::core::shared_kv_truncate(stages[i]->ss, resume, (void*) stages[i]->stream);
