@@ -18415,7 +18415,7 @@ int main(int argc, char** argv) {
         const bool pcie_keep_requested = [] {
             const char* v = std::getenv("STRATA_PCIE_KEEP"); return v && std::atoi(v) != 0;
         }();
-        const bool pcie_keep = pcie_keep_requested && serial_windows && stages.empty() &&
+        const bool pcie_keep = pcie_keep_requested && serial_windows && n_stages == 1 &&
             o.batch <= 0 && o.peer_device < 0 && !remote_opt && !multi_gpu &&
             !o.adapt_async && !o.adapt_async_self && o.pipeline_windows <= 0 && o.pcie_mode == "dma" &&
             strata::core::dma_batch_mode() == 0 && !aov && !drive.d.fetch_admit;
