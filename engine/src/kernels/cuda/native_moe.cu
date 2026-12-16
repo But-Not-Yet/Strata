@@ -23,6 +23,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
@@ -222,7 +223,7 @@ void launch_combine(const float* parts, const float* weights, const float* share
                     int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg = nullptr) {
     // 0.1.75.1 ran the zero-add / gated combines on the scalar kernel; their vec4 forms are #8211 parts (opt-in, strata/core/nv8211.hpp)
     if (vec4_combine_supported(parts, shared, output, n_embd, k) && (!GATED || shared != nullptr) &&
-        ((!ZADD && !GATED) || strata::nv8211_current())) {
+        ((!ZADD && !GATED) || strata::nv8211_current() || strata::core::q4_opt_enabled())) {
         const int64_t n4 = n_embd >> 2;
         launch_pdl(combine_k_vec4<ZADD, GATED>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0, s,
                    reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
