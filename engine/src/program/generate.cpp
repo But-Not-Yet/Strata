@@ -18821,7 +18821,12 @@ int main(int argc, char** argv) {
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (!swaps.empty() && cudaEventRecord(adapt_ev, adapt_stream) != cudaSuccess) {
+                // Copies may already be queued. Drain them before abandoning the round.
+                (void) cudaStreamSynchronize(adapt_stream);
+                std::fprintf(stderr, "strata serve: adaptive swap completion event failed\n");
+                return false;
+            }
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
             if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
@@ -24868,18 +24873,54 @@ int main(int argc, char** argv) {
                         const int64_t rd_need = (n - rd_from + ps - 1) / ps + 2;
                         (void) evict_idle_shared_kv(rd_need, b, -1, /*ignore_in_main=*/false, /*allow_evict_main=*/false);
                     }
-                    const bool from_ck = rd_ck != nullptr;
+                    bool from_ck = rd_ck != nullptr;
+                    bool slot_ck_ok = true;
                     if (from_ck)
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                            if (cudaDeviceSynchronize() != cudaSuccess ||
-                                !checkpoint_restore(k == 0 ? *rd_ck : rd_ck->stage_parts[k - 1], *bslot_ss[k][(size_t) b], g)) {
-                                std::printf("ERR restoring a conversation checkpoint failed\n");
-                                return 1;
+                            const cudaError_t sync_error = cudaDeviceSynchronize();
+                            if (sync_error != cudaSuccess) {
+                                std::fprintf(stderr, "strata serve: checkpoint restore: batch slot %d stage %zu: "
+                                                     "device synchronization failed: %s\n", b, k, cudaGetErrorString(sync_error));
+                                slot_ck_ok = false;
+                                break;
+                            }
+                            if (!checkpoint_restore(k == 0 ? *rd_ck : rd_ck->stage_parts[k - 1], *bslot_ss[k][(size_t) b], g)) {
+                                std::fprintf(stderr, "strata serve: checkpoint restore: batch slot %d stage %zu failed\n", b, k);
+                                slot_ck_ok = false;
+                                break;
                             }
                             if (bslot_ss[k][(size_t) b]->shared_kv)
                                 strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], rd_from, nullptr);
                         }
+                    if (!slot_ck_ok) {
+                        // A checkpoint that does not mount is a cache failure, not a reason to end the engine:
+                        // the slot's state may be half written, so it is zeroed and this turn reads the prompt
+                        // into it from token 0.  Only an unwell device ends the process.
+                        if (!checkpoint_failure_is_survivable()) {
+                            std::printf("ERR restoring a conversation checkpoint failed\n");
+                            return 1;
+                        }
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, nullptr);
+                            if (bslot_ss[k][(size_t) b]->shared_kv)
+                                strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], 0, nullptr);
+                            cudaDeviceSynchronize();
+                        }
+                        // The slot's drafter is half written for the same reason (its checkpoint's draft K/V was
+                        // written before the failure): zero it too, so the read from token 0 starts from clean
+                        // draft cells instead of the ones the failed restore left (F2).
+                        if ((size_t) b < slot_mtp.size() && slot_mtp[(size_t) b] != nullptr) {
+                            const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
+                            strata::core::qsa_state_zero(slot_mtp[(size_t) b]->kv_state_rw(), draft_geometry, nullptr);
+                            cudaDeviceSynchronize();
+                        }
+                        std::fprintf(stderr, "strata batch: slot %d: its checkpoint did not restore; the slot was "
+                                             "reset and this turn reads the prompt from token 0\n", b);
+                        from_ck = false;
+                        rd_from = 0;
+                    }
                     {   // the slot's drafter: its ring may hold cells past the checkpoint, from the reply it drafted for
                         const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
                         if (!slot_mtp[(size_t) b]->idle(err)) {
