@@ -868,6 +868,27 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+WRAP_YIELD = os.environ.get("STRATA_WRAP_YIELD", "1") == "1"
+WRAP_TRACE = os.environ.get("STRATA_WRAP_TRACE") == "1"
+
+
+class _WrapPrompt(list):
+    """Internal budget continuation. The engine may need to replay the last sampled token."""
+    def __init__(self, prefix, extra):
+        super().__init__(prefix)
+        self.extend(extra)
+        self.delta = len(extra) + 1
+
+
+def _queue_length(ids, embeddings, batch):
+    # Advisory only. The prefix may have been evicted. Always submit the complete
+    # prompt, use normal slot selection and charge full length on every retry.
+    if WRAP_YIELD and isinstance(ids, _WrapPrompt) and not embeddings and batch > 1:
+        if 0 < ids.delta < len(ids):
+            return ids.delta
+    return len(ids)
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -2085,11 +2106,13 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None, wrap_wait=False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        if wrap_wait:
+            entry.append(True)  # internal wrap only, independent of optional coalescing
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2323,6 +2346,16 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    def _can_yield_read(self, plen, yields):
+        if yields < self.YIELDS_MAX:
+            return self._shorter_waiting(plen)
+        if not WRAP_YIELD or yields != self.YIELDS_MAX:
+            return False
+        # One extra boundary for a live budget continuation only.
+        with self.slot_cv:
+            return any(len(e) > 5 and e[5] and e[0] * 2 <= plen and not e[4].is_set()
+                       for e in self.wait_lens)
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -2370,7 +2403,10 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
+        queued = _queue_length(ids, embeddings, self.batch)
+        if WRAP_TRACE and isinstance(ids, _WrapPrompt):
+            print(f"[wrap] full={len(prompt)} queued={queued}", flush=True)
+        ok = yield from self._take_control(cancel, queued, new=True, wrap_wait=queued < len(prompt),
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
         if not ok:
             self._release_preslot(cancel)
@@ -2436,8 +2472,7 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        if (reserved is None and not out and not embeddings and self._can_yield_read(len(prompt), yields)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -2539,6 +2574,8 @@ class StrataEngine:
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
+                        if WRAP_TRACE:
+                            print(f"[wrap] yielded slot={slot} read={len(self.slot_held[slot])}", flush=True)
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
@@ -2584,8 +2621,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        if (not asked and not embeddings and self._can_yield_read(len(prompt), yields)):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
@@ -7161,7 +7197,8 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = (_WrapPrompt(prompt + seg, extra) if wrap and seg and (WRAP_YIELD or WRAP_TRACE)
+                                  else prompt + seg + extra)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
