@@ -1166,6 +1166,7 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "UD4 23/12"},
             // (HIP only) UD-Q4_K_XL's: 47 layers Q4_K / Q5_1, 4 Q4_K / Q8_0, and the one Q5_K layer
             {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, "Q4_K / Q8_0"},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, "Q5_K / Q5_1"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, "Q5_K / Q8_0"},
@@ -1186,6 +1187,18 @@ int main(int argc, char** argv) {
             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "GSQ 16/17"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, "GSQ 16/21"},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, "GSQ 17/18"},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, "GSQ 17/21"},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "GSQ 17/22"},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "GSQ 18/18"},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "GSQ 18/21"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "GSQ 21/21"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "GSQ 21/22"},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, "GSQ 22/18"},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "GSQ 22/21"},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, "GSQ 22/22"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, "IQ down IQ2_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XS, "IQ down IQ2_XS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ down IQ2_S"},
@@ -1241,7 +1254,7 @@ int main(int argc, char** argv) {
             if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!only && (p.d == GGML_TYPE_Q4_K || signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)

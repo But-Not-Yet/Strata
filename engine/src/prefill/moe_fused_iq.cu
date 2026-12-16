@@ -2681,6 +2681,7 @@ unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 // per device: whether every kernel here runs (sm_80+, device code in this build, fits), and their occupancy
 struct DevInfo {
     bool done = false, ok = false;
+    bool gsq_iq_down = false;
     bool g1151 = false; // gfx1151 (Strix Halo): Q8_0 down layers on the F16 kernel by default (q8d_f16_default)
     bool g11_wmma = false; // gfx1100..gfx1151 (incl. gfx1103 780M & gfx1150 Strix Point): RDNA3/3.5 matrix-core targets
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
@@ -2925,6 +2926,10 @@ const DevInfo& dev_info() {
         hipFuncAttributes fa{};
         const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
         d.w12 = props && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
+        const char* gsq = std::getenv("STRATA_PF_GSQ_IQ_DOWN");
+        d.gsq_iq_down = props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100") &&
+                        GU_ROWS_K == 2048 && D_ROWS_K == 512 && gsq && gsq[0] == '1' && !gsq[1] &&
+                        !f16::requested();
         d.g1151 = props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
         d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         d.g11 = props && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
@@ -3354,8 +3359,19 @@ bool q6k_hip_requested() {
     return strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact();
 }
 #endif
+#if defined(__HIPCC__)
+static bool ud4_pair(int gu, int down, const DevInfo& d) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_UD4");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on && gu == T_IQ4_XS && down == T_Q4_K && D_ROWS_K % 256 == 0 &&
+           d.g11 && d.g11_wmma && !d.w12 && h11p_wanted();
+}
+#endif
 bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
+    if (d.gsq_iq_down && d.g11_wmma && !d.w12 && iq_down_format(t)) return true;
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
     if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d) || (d.g11_wmma && strata::core::rdna23_rx7900xt() && (q8gu_hip_requested() || q6k_hip_requested())))) return true;
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
@@ -3603,6 +3619,10 @@ bool native_supported(int gu_type, int d_type) {
     if (!covered && gu_type == T_NVFP4 && d_type == T_NVFP4) covered = strata::prefill::fp4_tc::wanted();
 #endif
     if (!covered) return false;
+#if defined(__HIPCC__)
+    if (iq_down_format(d_type) && dev_info().gsq_iq_down &&
+        (env_set != 1 || !iq_down_format(gu_type))) return false;
+#endif
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
@@ -3791,6 +3811,9 @@ bool native_supported(int gu_type, int d_type) {
     // keeps its own rule (STRATA_PF_FUSED_Q8D=1 or the K-quant route's)
     if (d.w12 && d_type == T_Q8_0 && !kq_on() && !q8d_hip_requested()) return false;
 #endif
+#if defined(__HIPCC__)
+    if (d.ok && ud4_pair(gu_type, d_type, d)) return requested();
+#endif
     if (!d.ok || !d_covered_on(d_type, d)) return false;
 #if !defined(__HIPCC__)
     if (d.t75 && !t75_pair_ok(d, gu_type, d_type)) return false;
@@ -3858,6 +3881,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if (!h11p_wanted()) return false;
     if (dev_info().w12 && r9700_h12p_wanted()) return r9700_takes_pair(gu_type, d_type);
+    if (ud4_pair(gu_type, d_type, dev_info())) return true;
     if (gu_type == T_NVFP4 && d_type == T_NVFP4) return true;
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
@@ -3915,7 +3939,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
     const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
 #else
-    constexpr bool kqd_pair = false;
+    const bool kqd_pair = ud4_pair(g.gu_type, g.d_type, d);
 #endif
     const bool gu_ok = gu_covered(g.gu_type) &&
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
@@ -4102,7 +4126,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
             else if constexpr (D_ROWS_K % 256 == 0) {
-                if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
+                if (g.d_type == T_Q4_K) STRATA_NH_D(T_Q4_K);
+                else if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
                 else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
                 else STRATA_NH_D(T_IQ4_NL);
             }
