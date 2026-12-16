@@ -25911,9 +25911,25 @@ int main(int argc, char** argv) {
                                     return false;
                                 }
                                 if (round.stuck) ++py_stuck;
-                            } else if (!batch_step()) {
-                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
-                                return false;
+                            } else {
+                                // Optional bounded decode burst for non-pipelined prefill.
+                                static const int burst = [] {
+                                    const char* p = std::getenv("STRATA_PREFILL_YIELD_STEPS");
+                                    if (!p || p[0] < '1' || p[0] > '8' || p[1]) return 1;
+                                    return int(p[0] - '0');
+                                }();
+                                for (int step = 0; step < burst; ++step) {
+                                    if (step) {
+                                        if (!batch_on() || !slot_kv_fits_active() || Clock::now() - td >= std::chrono::milliseconds(125)) break;
+                                        std::lock_guard<std::mutex> lk(in_mu);
+                                        if (!in_lines.empty()) break;
+                                    }
+                                    if (!batch_step()) {
+                                        in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
+                                        return false;
+                                    }
+                                    if (step) ++py_rounds;
+                                }
                             }
                             in_prompt_read = false;
                             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
@@ -25922,7 +25938,7 @@ int main(int argc, char** argv) {
                             ++py_rounds;
                             py_dec_ms += ms;
                             if (trace) {
-                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
+                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then a decode round "
                                                      "(%.1f ms)\n", (long long) q, ms);
                                 std::fflush(stderr);
                             }
