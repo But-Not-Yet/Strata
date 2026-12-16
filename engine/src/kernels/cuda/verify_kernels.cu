@@ -4921,8 +4921,8 @@ bool route_and_plan_256x8_supported() {
     // q4_lite (gfx11, wave32): one ballot per bit is the wave-wide __match_any_sync
     if (!strata::core::q4_opt_enabled()) return false;
     int dev = 0, warp_size = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    if (cudaDeviceGetAttribute(&warp_size, cudaDevAttrWarpSize, dev) != cudaSuccess) return false;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
     return warp_size == 32;
 #else
     return false;
