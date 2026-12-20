@@ -3601,6 +3601,51 @@ struct NcEngine::Impl {
 
 };
 
+
+// Build and write the Qwen4-style learned ranking sidecar next to an eprof file:
+// resident first -> heat (profile_hits since last save) desc -> prior eprof count rank asc -> index.
+static void nc_write_learned_profile(const std::string& eprof_path, int n_layers, int n_exp,
+                                     bool has_mtp,
+                                     const std::vector<uint8_t>& resident,
+                                     const std::vector<uint64_t>& heat,
+                                     const std::vector<uint64_t>& prior_trunk,
+                                     const std::vector<uint64_t>& prior_mtp) {
+    if (eprof_path.empty() || n_layers <= 0 || n_exp <= 0) return;
+    const int rows = n_layers + (has_mtp ? 1 : 0);
+    const size_t total = (size_t)rows * (size_t)n_exp;
+    if (resident.size() != total || heat.size() != total) return;
+    std::vector<uint64_t> prior(total, 0);
+    for (int l = 0; l < n_layers; ++l) {
+        if (prior_trunk.size() < (size_t)(l + 1) * (size_t)n_exp) break;
+        for (int e = 0; e < n_exp; ++e)
+            prior[(size_t)l * (size_t)n_exp + (size_t)e] = prior_trunk[(size_t)l * (size_t)n_exp + (size_t)e];
+    }
+    if (has_mtp && prior_mtp.size() == (size_t)n_exp) {
+        for (int e = 0; e < n_exp; ++e)
+            prior[(size_t)n_layers * (size_t)n_exp + (size_t)e] = prior_mtp[(size_t)e];
+    }
+    std::vector<size_t> order(total);
+    for (size_t i = 0; i < total; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (prior[a] != prior[b]) return prior[a] > prior[b];
+        return a < b;
+    });
+    std::vector<uint32_t> prior_rank(total, 0);
+    for (size_t r = 0; r < total; ++r) prior_rank[order[r]] = (uint32_t)r;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (resident[a] != resident[b]) return resident[a] > resident[b];
+        if (heat[a] != heat[b]) return heat[a] > heat[b];
+        if (prior_rank[a] != prior_rank[b]) return prior_rank[a] < prior_rank[b];
+        return a < b;
+    });
+    std::vector<std::pair<uint16_t, uint16_t>> ranked;
+    ranked.reserve(total);
+    for (size_t i : order) {
+        ranked.emplace_back((uint16_t)(i / (size_t)n_exp), (uint16_t)(i % (size_t)n_exp));
+    }
+    nc_learned_write(eprof_path + ".learned", n_layers, n_exp, has_mtp, ranked);
+}
+
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
@@ -3612,6 +3657,8 @@ void NcEngine::unload() {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         std::vector<uint64_t> merged_mtp;
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged, &merged_mtp);
+        const std::vector<uint64_t> prior_trunk = merged;
+        const std::vector<uint64_t> prior_mtp = merged_mtp;
         bool any_new = false;
         int moe_idx = 0;
         for (const auto& bw : impl_->blocks) {
@@ -3641,6 +3688,38 @@ void NcEngine::unload() {
         if (any_new) {
             Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged,
                                    write_mtp ? merged_mtp.data() : nullptr);
+            const int E = cfg_.num_experts;
+            const int rows = cfg_.num_moe_layers + (write_mtp ? 1 : 0);
+            const size_t total = (size_t)rows * (size_t)E;
+            std::vector<uint8_t> resident(total, 0);
+            std::vector<uint64_t> heat(total, 0);
+            int mi = 0;
+            for (const auto& bw : impl_->blocks) {
+                if (bw.spec.ffn != FfnKind::MOE) continue;
+                if (mi < cfg_.num_moe_layers) {
+                    for (int e = 0; e < E; ++e) {
+                        const size_t idx = (size_t)mi * (size_t)E + (size_t)e;
+                        const bool r = (e < (int)bw.moe.expert_to_slot.size() && bw.moe.expert_to_slot[(size_t)e] >= 0) ||
+                                       (!bw.moe.peer_expert_to_slot.empty() && e < (int)bw.moe.peer_expert_to_slot.size() &&
+                                        bw.moe.peer_expert_to_slot[(size_t)e] >= 0);
+                        resident[idx] = r ? 1 : 0;
+                        if (e < (int)bw.moe.profile_hits.size()) heat[idx] = bw.moe.profile_hits[(size_t)e];
+                    }
+                }
+                ++mi;
+            }
+            if (write_mtp && impl_->mtp.loaded) {
+                for (int e = 0; e < E; ++e) {
+                    const size_t idx = (size_t)cfg_.num_moe_layers * (size_t)E + (size_t)e;
+                    const bool r = (e < (int)impl_->mtp.moe.expert_to_slot.size() && impl_->mtp.moe.expert_to_slot[(size_t)e] >= 0) ||
+                                   (!impl_->mtp.moe.peer_expert_to_slot.empty() && e < (int)impl_->mtp.moe.peer_expert_to_slot.size() &&
+                                    impl_->mtp.moe.peer_expert_to_slot[(size_t)e] >= 0);
+                    resident[idx] = r ? 1 : 0;
+                    if (e < (int)impl_->mtp.moe.profile_hits.size()) heat[idx] = impl_->mtp.moe.profile_hits[(size_t)e];
+                }
+            }
+            nc_write_learned_profile(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, write_mtp,
+                                     resident, heat, prior_trunk, prior_mtp);
         }
     }
     impl_->eprof_path.clear();
@@ -3703,6 +3782,8 @@ void NcEngine::save_eprof_now(bool reset_hits) {
     std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
     std::vector<uint64_t> merged_mtp;
     Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged, &merged_mtp);
+    const std::vector<uint64_t> prior_trunk = merged;
+    const std::vector<uint64_t> prior_mtp = merged_mtp;
     bool any_new = false;
     int moe_idx = 0;
     for (auto& bw : impl_->blocks) {
@@ -3732,7 +3813,42 @@ void NcEngine::save_eprof_now(bool reset_hits) {
     if (any_new) {
         Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged,
                                write_mtp ? merged_mtp.data() : nullptr);
-        std::fprintf(stderr, "[nc eprof] request-end profile save: %d trunk layers%s\n",
+        // Learned ranking sidecar (resident -> heat -> prior), Qwen4 rank_learned_profile semantics.
+        {
+            const int E = cfg_.num_experts;
+            const int rows = cfg_.num_moe_layers + (write_mtp ? 1 : 0);
+            const size_t total = (size_t)rows * (size_t)E;
+            std::vector<uint8_t> resident(total, 0);
+            std::vector<uint64_t> heat(total, 0);
+            int mi = 0;
+            for (auto& bw : impl_->blocks) {
+                if (bw.spec.ffn != FfnKind::MOE) continue;
+                if (mi < cfg_.num_moe_layers) {
+                    for (int e = 0; e < E; ++e) {
+                        const size_t idx = (size_t)mi * (size_t)E + (size_t)e;
+                        const bool r = (e < (int)bw.moe.expert_to_slot.size() && bw.moe.expert_to_slot[(size_t)e] >= 0) ||
+                                       (!bw.moe.peer_expert_to_slot.empty() && e < (int)bw.moe.peer_expert_to_slot.size() &&
+                                        bw.moe.peer_expert_to_slot[(size_t)e] >= 0);
+                        resident[idx] = r ? 1 : 0;
+                        if (e < (int)bw.moe.profile_hits.size()) heat[idx] = bw.moe.profile_hits[(size_t)e];
+                    }
+                }
+                ++mi;
+            }
+            if (write_mtp && impl_->mtp.loaded) {
+                for (int e = 0; e < E; ++e) {
+                    const size_t idx = (size_t)cfg_.num_moe_layers * (size_t)E + (size_t)e;
+                    const bool r = (e < (int)impl_->mtp.moe.expert_to_slot.size() && impl_->mtp.moe.expert_to_slot[(size_t)e] >= 0) ||
+                                   (!impl_->mtp.moe.peer_expert_to_slot.empty() && e < (int)impl_->mtp.moe.peer_expert_to_slot.size() &&
+                                    impl_->mtp.moe.peer_expert_to_slot[(size_t)e] >= 0);
+                    resident[idx] = r ? 1 : 0;
+                    if (e < (int)impl_->mtp.moe.profile_hits.size()) heat[idx] = impl_->mtp.moe.profile_hits[(size_t)e];
+                }
+            }
+            nc_write_learned_profile(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, write_mtp,
+                                     resident, heat, prior_trunk, prior_mtp);
+        }
+        std::fprintf(stderr, "[nc eprof] request-end profile save: %d trunk layers%s (+learned)\n",
                      cfg_.num_moe_layers, write_mtp ? " + MTP" : "");
         std::fflush(stderr);
     }
@@ -4736,6 +4852,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->eprof_path = Impl::resolve_eprof_path(opts);
     placement_.eprof_loaded = Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts,
                                                     impl_->eprof_counts, &impl_->eprof_mtp_counts);
+    // Prefer the learned ranked sidecar (resident -> heat -> prior) when present; NCEPROF2 remains the
+    // count-merge file for saving/backward compatibility.
+    if (placement_.eprof_loaded && !impl_->eprof_path.empty()) {
+        std::vector<uint64_t> learned_trunk, learned_mtp;
+        bool learned_has_mtp = false;
+        if (nc_learned_read(impl_->eprof_path + ".learned", cfg_.num_moe_layers, cfg_.num_experts,
+                            learned_trunk, &learned_mtp, &learned_has_mtp)) {
+            impl_->eprof_counts = std::move(learned_trunk);
+            impl_->eprof_mtp_counts = std::move(learned_mtp);
+            placement_.eprof_loaded = true;
+            std::fprintf(stderr, "[nc eprof] learned profile loaded (resident->heat->prior, rows=%d)\n",
+                         cfg_.num_moe_layers + (learned_has_mtp ? 1 : 0));
+        }
+    }
     placement_.eprof_mtp_loaded = impl_->mtp.loaded && placement_.eprof_loaded &&
         impl_->eprof_mtp_counts.size() == (size_t)cfg_.num_experts;
     if (placement_.eprof_mtp_loaded) {
