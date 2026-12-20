@@ -88,6 +88,12 @@ void nc_split_6_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o5, int d5,
                      int T, cudaStream_t stream);
 
+// NC_GDP_CONV_V2 opt-in helpers (NC_GDP_CONV_V2=1; default off keeps original split/conv kernels).
+// Tail-only split: copies fused[.., qkv_off..] (gate=dg, decay=dd, beta=db) while q/k/v stay in the fused row.
+void nc_split_gdp_gdb_bf16(const __nv_bfloat16* fused, int qkv_off, int row_stride,
+                           __nv_bfloat16* og, int dg, __nv_bfloat16* od, int dd,
+                           __nv_bfloat16* ob, int db, int T, cudaStream_t stream);
+
 void nc_split_5_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0,
                      __nv_bfloat16* o1, int d1,
@@ -187,6 +193,17 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
+
+inline constexpr int NC_GDP_CONV_V2_MIN_T = 16;
+bool nc_gdp_conv_v2_enabled();
+
+// Same conv1d+SiLU math as nc_gdp_conv1d_silu_qkv, but inputs may be row-strided slices of the fused buffer
+// (q_in_stride/k_in_stride/v_in_stride in bf16 elements; outputs/states stay dense [T,C] / [C,3]).
+void nc_gdp_conv1d_silu_qkv_v2_strided(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq, int q_in_stride,
+                                       const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk, int k_in_stride,
+                                       const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int v_in_stride,
+                                       int T, cudaStream_t stream,
+                                       __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,

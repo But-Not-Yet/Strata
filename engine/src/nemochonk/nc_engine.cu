@@ -2224,6 +2224,10 @@ struct NcEngine::Impl {
         const int dd = cfg.gdp_n_v_heads;
         const int db = cfg.gdp_n_v_heads * cfg.gdp_num_householder;
         const bool gdp_parts = nc_prof_gdp_parts_enabled();
+        const bool gdp_v2 = nc_gdp_conv_v2_enabled();
+        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+        const int fused_d = dq + dk + dv + dg + dd + db;
+        bool fused_qkv_in = false;
 
         const __nv_bfloat16* p_q = g.d_gdp_q;
         const __nv_bfloat16* p_k = g.d_gdp_k;
@@ -2249,9 +2253,20 @@ struct NcEngine::Impl {
                 p_d = p_g + dg;
                 p_b = p_d + dd;
             } else {
-                nc_split_6_bf16(g.d_gdp_fused,
-                                g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
-                                g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+                if (gdp_v2 && !rec && T >= NC_GDP_CONV_V2_MIN_T) {
+                    // NC_GDP_CONV_V2: q/k/v are consumed straight from the fused row by conv v2; only the
+                    // gate/decay/beta tail is split out for o_norm and recurrence.
+                    nc_split_gdp_gdb_bf16(g.d_gdp_fused, dq + dk + dv, fused_d,
+                                          g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+                    p_q = g.d_gdp_fused;
+                    p_k = p_q + dq;
+                    p_v = p_k + dk;
+                    fused_qkv_in = true;
+                } else {
+                    nc_split_6_bf16(g.d_gdp_fused,
+                                    g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
+                                    g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+                }
                 if (gdp_parts) nc_prof_mark(NC_PROF_GDP_SPLIT, g.stream);
             }
         } else if (w.fused_in_mode == 5) {
@@ -2278,14 +2293,21 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
-        nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
-                               p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
-                               p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
-                               T, g.stream,
-                               rec ? st.q_conv_hist : nullptr,
-                               rec ? st.k_conv_hist : nullptr,
-                               rec ? st.v_conv_hist : nullptr);
+        if (fused_qkv_in) {
+            nc_gdp_conv1d_silu_qkv_v2_strided(
+                p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq, fused_d,
+                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk, fused_d,
+                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv, fused_d,
+                T, g.stream, nullptr, nullptr, nullptr);
+        } else {
+            nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+                                   p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
+                                   p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
+                                   T, g.stream,
+                                   rec ? st.q_conv_hist : nullptr,
+                                   rec ? st.k_conv_hist : nullptr,
+                                   rec ? st.v_conv_hist : nullptr);
+        }
         if (gdp_parts) nc_prof_mark(NC_PROF_GDP_CONV, g.stream);
 
         static const int env_wy_min_t = []() {
