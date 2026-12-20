@@ -52,7 +52,8 @@ __device__ __forceinline__ ncww_frag ncww_load_frag(const _Float16* xs, int stri
 __device__ __forceinline__ void ncww_decode8(ncww_frag& b, int off, uint32_t p, float sc_half) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        b[off + j] = (_Float16)(d_e2m1_2x_reg(p >> (4 * j)) * sc_half);
+        const float wv = d_e2m1_2x_reg(p >> (4 * j)) * sc_half;
+        b[off + j] = (_Float16)fminf(fmaxf(wv, -65504.0f), 65504.0f);
     }
 }
 
