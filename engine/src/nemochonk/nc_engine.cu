@@ -2661,9 +2661,11 @@ struct NcEngine::Impl {
             // T=3 MTP verify measured 82 tok/s with WMMA grouped vs 149 with scalar grouped; prefill T=2048
             // measured 1439 vs 1078.  Keep WMMA for prefill-sized batches, scalar for small verify windows.
             const bool hip_wmma_g32_req = nc_hip_wmma_grouped32_enabled();
+            const bool hip_wmma_g64_req = nc_hip_wmma_grouped64_enabled();
             const bool hip_wmma_g = nc_hip_wmma_grouped_enabled() && T >= 16 && (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
             const bool hip_wmma_g32 = hip_wmma_g && hip_wmma_g32_req;
-            const size_t hip_wmma_cap = hip_wmma_g32 ? 32 : 16;
+            const bool hip_wmma_g64 = hip_wmma_g && hip_wmma_g64_req;
+            const size_t hip_wmma_cap = hip_wmma_g64 ? 64 : (hip_wmma_g32 ? 32 : 16);
             const size_t max_gpu_g  = hip_wmma_g ? hip_wmma_cap : ((T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
             const size_t max_peer_g = hip_wmma_g ? hip_wmma_cap : ((T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
 
@@ -2974,7 +2976,7 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
             const bool hip_wmma_cold = nc_hip_wmma_grouped_enabled() && T >= 16 && (L & 31) == 0 && (I & 31) == 0 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
             const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u)
-                                              : (mxfp4_tc_shape ? (nc_hip_wmma_grouped_enabled() ? ((hip_wmma_cold && nc_hip_wmma_grouped32_enabled()) ? 32u : 16u) : 64u) : 8u);
+                                              : (mxfp4_tc_shape ? (nc_hip_wmma_grouped_enabled() ? ((hip_wmma_cold && nc_hip_wmma_grouped64_enabled()) ? 64u : ((hip_wmma_cold && nc_hip_wmma_grouped32_enabled()) ? 32u : 16u)) : 64u) : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;

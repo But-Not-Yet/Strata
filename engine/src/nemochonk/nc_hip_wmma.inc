@@ -504,6 +504,268 @@ __global__ void __launch_bounds__(256) k_mxfp4_w2_hip_wmma_g32(
 }
 
 // ----------------------------------------------------------------------------
+// Grouped MXFP4 experts: W1 (inter_dim x latent_dim), up to 64 tokens per weight pass (opt-in
+// NC_HIP_WMMA_GROUPED64=1). Same grid/thread layout as k_mxfp4_w1_hip_wmma: 256 threads = 8 warps,
+// a warp owns 16 weight rows. Each warp decodes each 16-k weight fragment (B) ONCE and feeds up to
+// four 16-token activation fragments (xs rows 0..15, 16..31, 32..47, 48..63) into separate f32
+// accumulators. Empty 16-token batches are skipped with uniform (per-CTA) branches. Per-token k order
+// (tt loop, f32 WMMA accumulation) and the clamped_relu2 output clamp are unchanged, so W1 output
+// matches the 16/32-token paths per token.
+// SMEM = xs 64*264 f16 (33792 B) + s_toks 64*4 B = 34048 B.
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_mxfp4_w1_hip_wmma_g64(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    __nv_bfloat16* __restrict__ inter_out,
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+#if defined(NC_HIP_WMMA_DEV)
+    constexpr int KT = 256;
+    constexpr int XS = KT + 8;  // halves per activation row; rows stay 16-byte aligned
+    constexpr int MT = 64;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+    const int tc0 = (cnt < 16) ? cnt : 16;
+    const int tc1 = (cnt > 16) ? ((cnt - 16 < 16) ? (cnt - 16) : 16) : 0;
+    const int tc2 = (cnt > 32) ? ((cnt - 32 < 16) ? (cnt - 32) : 16) : 0;
+    const int tc3 = (cnt > 48) ? ((cnt - 48 < 16) ? (cnt - 48) : 16) : 0;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = lane & 15;
+    const int hh = lane >> 4;
+    const int row = blockIdx.x * 128 + warp * 16 + n;
+    const bool live = row < inter_dim;
+    const int K = latent_dim;
+    const int n_scale = K >> 5;
+    const uint8_t* wrow = grp.w1_packed + (int64_t)(live ? row : 0) * (K >> 1);
+    const uint8_t* srow = grp.w1_scale + (int64_t)(live ? row : 0) * n_scale;
+
+    __shared__ __align__(16) _Float16 xs[MT * XS];
+    __shared__ int32_t s_toks[MT];
+
+    if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
+    __syncthreads();
+
+    ncww_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int kt = 0; kt < K; kt += KT) {
+        for (int idx = threadIdx.x; idx < MT * (KT / 8); idx += 256) {
+            const int m = idx >> 5;              // 0..63 token row
+            const int c8 = idx & (KT / 8 - 1);   // 8-half chunk inside the 256-k tile
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            const int kk = kt + c8 * 8;
+            if (m < cnt && kk < K) {
+                v = __ldg(reinterpret_cast<const uint4*>(latent_in + (int64_t)s_toks[m] * K + kk));
+            }
+            *reinterpret_cast<ncww_h8*>(&xs[m * XS + c8 * 8]) = ncww_bf16x8_to_h8(v);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int tt = 0; tt < KT / 16; ++tt) {
+            const int k0 = kt + tt * 16;
+            if (k0 >= K) break;
+            ncww_frag b;
+            if (live) {
+                const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(srow + (k0 >> 5)));
+#if defined(__GFX12__)
+                const uint32_t p = __ldg(reinterpret_cast<const uint32_t*>(wrow + (k0 >> 1) + 4 * hh));
+                ncww_decode8(b, 0, p, sc_half);
+#else
+                const uint2 p2 = __ldg(reinterpret_cast<const uint2*>(wrow + (k0 >> 1)));
+                ncww_decode8(b, 0, p2.x, sc_half);
+                ncww_decode8(b, 8, p2.y, sc_half);
+#endif
+            } else {
+#if defined(__GFX12__)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) b[i] = (_Float16)0;
+#else
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) b[i] = (_Float16)0;
+#endif
+            }
+            const ncww_frag a0 = ncww_load_frag(xs, XS, n, tt * 16, hh);
+            acc0 = ncww_wmma(a0, b, acc0);
+            if (tc1 > 0) {
+                const ncww_frag a1 = ncww_load_frag(xs, XS, 16 + n, tt * 16, hh);
+                acc1 = ncww_wmma(a1, b, acc1);
+            }
+            if (tc2 > 0) {
+                const ncww_frag a2 = ncww_load_frag(xs, XS, 32 + n, tt * 16, hh);
+                acc2 = ncww_wmma(a2, b, acc2);
+            }
+            if (tc3 > 0) {
+                const ncww_frag a3 = ncww_load_frag(xs, XS, 48 + n, tt * 16, hh);
+                acc3 = ncww_wmma(a3, b, acc3);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (live) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = ncww_tok(i, hh);
+            if (m < tc0) {
+                inter_out[(int64_t)(grp.tok_offset + m) * inter_dim + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc0[i], clamp_scale, inv_clamp));
+            }
+            if (m < tc1) {
+                inter_out[(int64_t)(grp.tok_offset + 16 + m) * inter_dim + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc1[i], clamp_scale, inv_clamp));
+            }
+            if (m < tc2) {
+                inter_out[(int64_t)(grp.tok_offset + 32 + m) * inter_dim + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc2[i], clamp_scale, inv_clamp));
+            }
+            if (m < tc3) {
+                inter_out[(int64_t)(grp.tok_offset + 48 + m) * inter_dim + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc3[i], clamp_scale, inv_clamp));
+            }
+        }
+    }
+#else
+    (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
+    (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp;
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// Grouped MXFP4 experts: W2 (latent_dim x inter_dim), up to 64 tokens per weight pass (opt-in
+// NC_HIP_WMMA_GROUPED64=1). Same quad-accumulator fragment reuse as k_mxfp4_w1_hip_wmma_g64;
+// reads the task-indexed inter_scratch and accumulates into latent_accum[original token] with
+// atomicAdd, using the same per-token weight multiply and f32 accumulation order as the 16/32-token
+// paths (no summation order change inside a token).
+// SMEM = xs 64*264 f16 (33792 B) + s_toks 64*4 B + s_wts 64*4 B = 34304 B.
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_mxfp4_w2_hip_wmma_g64(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    float* __restrict__ latent_accum,
+    int latent_dim, int inter_dim) {
+#if defined(NC_HIP_WMMA_DEV)
+    constexpr int KT = 256;
+    constexpr int XS = KT + 8;
+    constexpr int MT = 64;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+    const int tc0 = (cnt < 16) ? cnt : 16;
+    const int tc1 = (cnt > 16) ? ((cnt - 16 < 16) ? (cnt - 16) : 16) : 0;
+    const int tc2 = (cnt > 32) ? ((cnt - 32 < 16) ? (cnt - 32) : 16) : 0;
+    const int tc3 = (cnt > 48) ? ((cnt - 48 < 16) ? (cnt - 48) : 16) : 0;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = lane & 15;
+    const int hh = lane >> 4;
+    const int row = blockIdx.x * 128 + warp * 16 + n;
+    const bool live = row < latent_dim;
+    const int K = inter_dim;
+    const int n_scale = K >> 5;
+    const uint8_t* wrow = grp.w2_packed + (int64_t)(live ? row : 0) * (K >> 1);
+    const uint8_t* srow = grp.w2_scale + (int64_t)(live ? row : 0) * n_scale;
+
+    __shared__ __align__(16) _Float16 xs[MT * XS];
+    __shared__ int32_t s_toks[MT];
+    __shared__ float s_wts[MT];
+
+    if (threadIdx.x < cnt) {
+        s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
+        s_wts[threadIdx.x]  = group_weights[grp.tok_offset + threadIdx.x];
+    }
+    __syncthreads();
+
+    ncww_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ncww_f8 acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int kt = 0; kt < K; kt += KT) {
+        for (int idx = threadIdx.x; idx < MT * (KT / 8); idx += 256) {
+            const int m = idx >> 5;
+            const int c8 = idx & (KT / 8 - 1);
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            const int kk = kt + c8 * 8;
+            if (m < cnt && kk < K) {
+                v = __ldg(reinterpret_cast<const uint4*>(
+                    inter_in + (int64_t)(grp.tok_offset + m) * K + kk));
+            }
+            *reinterpret_cast<ncww_h8*>(&xs[m * XS + c8 * 8]) = ncww_bf16x8_to_h8(v);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int tt = 0; tt < KT / 16; ++tt) {
+            const int k0 = kt + tt * 16;
+            if (k0 >= K) break;
+            ncww_frag b;
+            if (live) {
+                const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(srow + (k0 >> 5)));
+#if defined(__GFX12__)
+                const uint32_t p = __ldg(reinterpret_cast<const uint32_t*>(wrow + (k0 >> 1) + 4 * hh));
+                ncww_decode8(b, 0, p, sc_half);
+#else
+                const uint2 p2 = __ldg(reinterpret_cast<const uint2*>(wrow + (k0 >> 1)));
+                ncww_decode8(b, 0, p2.x, sc_half);
+                ncww_decode8(b, 8, p2.y, sc_half);
+#endif
+            } else {
+#if defined(__GFX12__)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) b[i] = (_Float16)0;
+#else
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) b[i] = (_Float16)0;
+#endif
+            }
+            const ncww_frag a0 = ncww_load_frag(xs, XS, n, tt * 16, hh);
+            acc0 = ncww_wmma(a0, b, acc0);
+            if (tc1 > 0) {
+                const ncww_frag a1 = ncww_load_frag(xs, XS, 16 + n, tt * 16, hh);
+                acc1 = ncww_wmma(a1, b, acc1);
+            }
+            if (tc2 > 0) {
+                const ncww_frag a2 = ncww_load_frag(xs, XS, 32 + n, tt * 16, hh);
+                acc2 = ncww_wmma(a2, b, acc2);
+            }
+            if (tc3 > 0) {
+                const ncww_frag a3 = ncww_load_frag(xs, XS, 48 + n, tt * 16, hh);
+                acc3 = ncww_wmma(a3, b, acc3);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (live) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = ncww_tok(i, hh);
+            if (m < tc0) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[m] * latent_dim + row], s_wts[m] * acc0[i]);
+            }
+            if (m < tc1) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[16 + m] * latent_dim + row], s_wts[16 + m] * acc1[i]);
+            }
+            if (m < tc2) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[32 + m] * latent_dim + row], s_wts[32 + m] * acc2[i]);
+            }
+            if (m < tc3) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[48 + m] * latent_dim + row], s_wts[48 + m] * acc3[i]);
+            }
+        }
+    }
+#else
+    (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)latent_accum; (void)latent_dim; (void)inter_dim;
+#endif
+}
+
+// ----------------------------------------------------------------------------
 // DSA Lightning Indexer prefill scorer, HIP f16 WMMA: 32 query tokens x 32 keys per CTA, 64 threads (2 warps).
 // Loads each 32-key tile of idx_k_cache ONCE for all query tokens and all indexer heads; Q is converted to f16 per head.
 // Writes the same score layout as k_dsa_indexer_scores_vec / k_dsa_indexer_scores_tc so k_dsa_radix_topk is unchanged.

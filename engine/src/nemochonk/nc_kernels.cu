@@ -110,6 +110,32 @@ bool nc_hip_wmma_grouped_enabled() {
 #endif
 }
 
+// Opt-in 64-token groups on the HIP f16 WMMA grouped MXFP4 path (NC_HIP_WMMA_GROUPED64=1).
+// Only takes effect together with NC_HIP_WMMA_GROUPED and a supported gfx11/gfx12 device; default off.
+// When both 64 and 32 are requested, 64 wins (up to 64 tokens/group).
+bool nc_hip_wmma_grouped64_enabled() {
+#if defined(STRATA_USE_HIP)
+    static int requested_cache = -1;
+    if (requested_cache < 0) {
+        requested_cache = nc_env_truthy(std::getenv("NC_HIP_WMMA_GROUPED64")) ? 1 : 0;
+        if (requested_cache) {
+            const bool ok = nc_hip_wmma_arch_ok();
+            if (ok && nc_hip_wmma_grouped_enabled()) {
+                std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts 64-token groups enabled (up to 64 tokens/group, NC_HIP_WMMA_GROUPED64=1)\n");
+            } else if (ok) {
+                std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED64=1 requested but NC_HIP_WMMA_GROUPED is not enabled; keeping 16-token groups\n");
+            } else {
+                std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED64=1 requested but this device has no f16 WMMA path; keeping scalar grouped experts\n");
+            }
+        }
+    }
+    if (!requested_cache) return false;
+    return nc_hip_wmma_arch_ok() && nc_hip_wmma_grouped_enabled();
+#else
+    return false;
+#endif
+}
+
 // Opt-in 32-token groups on the HIP f16 WMMA grouped MXFP4 path (NC_HIP_WMMA_GROUPED32=1).
 // Only takes effect together with NC_HIP_WMMA_GROUPED and a supported gfx11/gfx12 device; default off.
 bool nc_hip_wmma_grouped32_enabled() {
@@ -120,7 +146,11 @@ bool nc_hip_wmma_grouped32_enabled() {
         if (requested_cache) {
             const bool ok = nc_hip_wmma_arch_ok();
             if (ok && nc_hip_wmma_grouped_enabled()) {
-                std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts 32-token groups enabled (up to 32 tokens/group, NC_HIP_WMMA_GROUPED32=1)\n");
+                if (nc_hip_wmma_grouped64_enabled()) {
+                    std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED32=1 ignored: NC_HIP_WMMA_GROUPED64=1 takes precedence (up to 64 tokens/group)\n");
+                } else {
+                    std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts 32-token groups enabled (up to 32 tokens/group, NC_HIP_WMMA_GROUPED32=1)\n");
+                }
             } else if (ok) {
                 std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED32=1 requested but NC_HIP_WMMA_GROUPED is not enabled; keeping 16-token groups\n");
             } else {
@@ -5260,6 +5290,18 @@ void nc_mxfp4_experts_gpu_grouped(
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
     if (use_hip_wmma && nc_hip_wmma_grouped_enabled() && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        if (nc_hip_wmma_grouped64_enabled()) {
+            dim3 g1((inter_dim + 127) / 128, n_groups);
+            k_mxfp4_w1_hip_wmma_g64<<<g1, 256, 0, stream>>>(
+                latent_in, d_groups, d_group_tok_ids, inter_scratch,
+                inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+
+            dim3 g2((latent_dim + 127) / 128, n_groups);
+            k_mxfp4_w2_hip_wmma_g64<<<g2, 256, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim);
+            return;
+        }
         if (nc_hip_wmma_grouped32_enabled()) {
             dim3 g1((inter_dim + 127) / 128, n_groups);
             k_mxfp4_w1_hip_wmma_g32<<<g1, 256, 0, stream>>>(
