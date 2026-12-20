@@ -63,6 +63,9 @@ bool nc_cpu_has_avx512() noexcept;
 int nc_usable_cpu_count();
 // Default CpuMxfp4Pool size when --cpu-threads is not given. The pool's workers spin while they wait for work,
 // so this must not oversubscribe the CPUs counted by nc_usable_cpu_count(). Always >= 1.
+// CpuMxfp4Pool(0) also honors NC_CPU_THREADS (a positive integer overrides the automatic size; experiments only,
+// the default stays nc_auto_cpu_threads()). NC_CPU_PANEL_FAST=1 opts into the 2-FMA AVX-512 panel accumulation
+// order (slightly different float rounding from the bit-exact order; see nc_mxfp4_panel_avx512_predeint_impl).
 int nc_auto_cpu_threads();
 
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
@@ -123,10 +126,18 @@ private:
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
 
+    float* inter_data() noexcept { return inter_buf_.data() + inter_off_; }
+    float* deint_data() noexcept { return deint_latent_.data() + deint_off_; }
+
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
+    bool cur_predeint_ = false;   // phase 0/1 MXFP4 inputs are pre-deinterleaved (AVX-512 path)
+    bool fast_panel_ = false;     // NC_CPU_PANEL_FAST=1: opt-in 2-FMA accumulation order
     int  cur_total_group_toks_ = 0;
+    size_t inter_off_ = 0;        // float offset that makes inter_buf_.data()+inter_off_ 64-byte aligned
+    size_t deint_off_ = 0;        // same for deint_latent_
+    std::vector<float> deint_latent_;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
@@ -192,6 +203,22 @@ void nc_mxfp4_panel_avx512_impl(const uint8_t* packed_base, size_t packed_stride
                                 const uint8_t* scale_base, size_t scale_stride,
                                 const float* const* x_ptrs, int cnt, int nrows, int K,
                                 float* const* out_ptrs) noexcept;
+// Same panel over pre-deinterleaved activations: each x_ptrs[m] row holds the same [even 16][odd 16] layout per
+// 32-float MXFP4 block that nc_mxfp4_panel_avx512_impl builds internally (see nc_mxfp4_deinterleave_* below), so
+// the pool can pay the de-interleave once per token instead of once per 64/32-row tile. fast=true selects the
+// opt-in 2-FMA accumulation order (weights pre-scaled by the block UE8M0 scale); any out-of-range scale byte
+// (0 or >=253) makes that call fall back to the bit-exact order. cnt>8 is split into 8-token batches inside.
+void nc_mxfp4_panel_avx512_predeint_impl(const uint8_t* packed_base, size_t packed_stride,
+                                         const uint8_t* scale_base, size_t scale_stride,
+                                         const float* const* x_ptrs, int cnt, int nrows, int K,
+                                         float* const* out_ptrs, bool fast) noexcept;
+// De-interleave `rows` activation rows of length K (multiple of 32) from src (stride src_stride floats) into
+// dst (stride K floats), converting each 32-float block to [even 16][odd 16].
+void nc_mxfp4_deinterleave_rows_avx512_impl(const float* src, size_t src_stride,
+                                            float* dst, int rows, int K) noexcept;
+// In-place de-interleave of `cols` (multiple of 32) columns in each of `rows` rows at float stride row_stride.
+void nc_mxfp4_deinterleave_cols_inplace_avx512_impl(float* base, size_t row_stride,
+                                                    int rows, int cols) noexcept;
 void nc_clamped_relu2_avx512_impl(const float* src, float* dst, int n, float clamp_scale) noexcept;
 #endif
 
