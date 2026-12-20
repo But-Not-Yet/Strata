@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -139,6 +140,7 @@ struct NcProfDeviceTimeline {
     std::vector<int> label;
     size_t used = 0;
     cudaStream_t stream = nullptr;
+    uint64_t base_epoch_ns = 0;
 };
 
 struct NcProfState {
@@ -158,6 +160,64 @@ inline NcProfState& nc_prof_state() {
     return s;
 }
 
+// Opt-in timestamped trace (NC_PROF_TRACE=1 with NC_PROF=1 and NC_PROF_REQ=1):
+// records host wall-clock epoch_ns for every phase mark and host timer, then dumps
+// CSV at request end to NC_PROF_TRACE_FILE (append; header on first use).
+inline bool nc_prof_trace_enabled() {
+    static int cached = -1;
+    if (cached < 0) cached = (nc_prof_enabled() && nc_prof_truthy(std::getenv("NC_PROF_TRACE"))) ? 1 : 0;
+    return cached == 1;
+}
+
+struct NcProfTraceRec {
+    int req;
+    uint64_t epoch_ns;
+    int kind;       // 0=mark 1=host 2=req_begin 3=req_end 4=forward
+    int phase;
+    double dur_ms;
+    unsigned long long forward;
+};
+
+inline std::vector<NcProfTraceRec>& nc_prof_trace_buf() {
+    static std::vector<NcProfTraceRec> v;
+    return v;
+}
+inline int& nc_prof_trace_req_id() {
+    static int r = 0;
+    return r;
+}
+inline uint64_t nc_prof_epoch_ns() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
+inline void nc_prof_trace_push(int kind, int phase, double dur_ms, uint64_t epoch_ns = 0) {
+    if (!nc_prof_trace_enabled()) return;
+    auto& v = nc_prof_trace_buf();
+    if (v.size() >= 2000000u) return;
+    NcProfState& st = nc_prof_state();
+    if (epoch_ns == 0) epoch_ns = nc_prof_epoch_ns();
+    v.push_back(NcProfTraceRec{nc_prof_trace_req_id(), epoch_ns, kind, phase, dur_ms, st.forwards});
+}
+inline void nc_prof_trace_dump() {
+    if (!nc_prof_trace_enabled()) return;
+    auto& v = nc_prof_trace_buf();
+    if (v.empty()) return;
+    const char* path = std::getenv("NC_PROF_TRACE_FILE");
+    if (!path || !*path) path = "/tmp/nc_prof_trace.csv";
+    std::FILE* f = std::fopen(path, "a");
+    if (!f) return;
+    std::fseek(f, 0, SEEK_END);
+    const bool empty = std::ftell(f) == 0;
+    if (empty) std::fprintf(f, "req,epoch_ns,kind,phase_id,phase,dur_ms,forward\n");
+    for (const auto& r : v) {
+        const char* k = r.kind == 0 ? "mark" : r.kind == 1 ? "host" : r.kind == 2 ? "req_begin" : r.kind == 3 ? "req_end" : r.kind == 4 ? "forward" : "other";
+        const char* pn = (r.phase >= 0 && r.phase < NC_PROF_COUNT) ? nc_prof_phase_name(r.phase) : "-";
+        std::fprintf(f, "%d,%llu,%s,%d,%s,%.6f,%llu\n", r.req, (unsigned long long)r.epoch_ns, k, r.phase, pn, r.dur_ms, r.forward);
+    }
+    std::fclose(f);
+    v.clear();
+}
+
 inline void nc_prof_set_active(bool on) {
     if (!nc_prof_enabled()) return;
     nc_prof_state().active = on;
@@ -172,13 +232,19 @@ inline void nc_prof_flush_devs() {
         if (tl.used > 1) {
             cudaSetDevice(d);
             cudaEventSynchronize(tl.ev[tl.used - 1]);
+            double cum_ms = 0.0;
             for (size_t i = 1; i < tl.used; ++i) {
                 float ms = 0.0f;
                 if (cudaEventElapsedTime(&ms, tl.ev[i - 1], tl.ev[i]) == cudaSuccess && ms >= 0.0f) {
+                    cum_ms += (double)ms;
                     const int ph = tl.label[i];
                     if (ph >= 0 && ph < NC_PROF_COUNT) {
                         st.acc_ms[ph] += (double)ms;
                         st.acc_n[ph]++;
+                        if (nc_prof_trace_enabled() && tl.base_epoch_ns != 0) {
+                            const uint64_t ep = tl.base_epoch_ns + (uint64_t)(cum_ms * 1e6);
+                            nc_prof_trace_push(0, ph, (double)ms, ep);
+                        }
                     }
                 }
             }
@@ -220,6 +286,7 @@ inline void nc_prof_touch(cudaStream_t stream) {
     if (cudaEventRecord(tl.ev[0], stream) != cudaSuccess) return;
     tl.label[0] = NC_PROF_OTHER;
     tl.used = 1;
+    tl.base_epoch_ns = nc_prof_epoch_ns();
 }
 
 inline void nc_prof_mark(int phase, cudaStream_t stream) {
@@ -249,6 +316,7 @@ inline void nc_prof_add_host(int phase, double ms) {
     NcProfState& st = nc_prof_state();
     st.host_ms[phase] += ms;
     st.host_n[phase]++;
+    nc_prof_trace_push(1, phase, ms);
 }
 
 inline void nc_prof_add_wall(double ms) {
@@ -314,6 +382,7 @@ inline void nc_prof_note_forward() {
     if (!nc_prof_enabled()) return;
     NcProfState& st = nc_prof_state();
     st.forwards++;
+    nc_prof_trace_push(4, -1, 0.0);
     if (nc_prof_each_delta_enabled()) {
         // NC_PROF_EACH_DELTA=1: print only this forward call's delta and reset (readable per-step output).
         nc_prof_print_summary(true, "forward_delta");
@@ -325,12 +394,19 @@ inline void nc_prof_note_forward() {
 // Optional request boundaries (NC_PROF_REQ=1): reset at start of a request, print+reset at its end.
 inline void nc_prof_request_begin() {
     if (!nc_prof_enabled() || !nc_prof_request_enabled()) return;
+    if (nc_prof_trace_enabled()) {
+        nc_prof_trace_buf().clear();
+        nc_prof_trace_req_id()++;
+    }
     nc_prof_reset();
+    nc_prof_trace_push(2, -1, 0.0);
 }
 
 inline void nc_prof_request_end(const char* label = nullptr) {
     if (!nc_prof_enabled() || !nc_prof_request_enabled()) return;
+    nc_prof_trace_push(3, -1, 0.0);
     nc_prof_print_summary(true, label && *label ? label : "request");
+    nc_prof_trace_dump();
 }
 
 // Small host timer helper for CPU wait phases.

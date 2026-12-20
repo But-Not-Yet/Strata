@@ -353,6 +353,8 @@ public:
     // Opt-in profiling summaries / request boundaries (NC_PROF / NC_EPROF_STATS); no-op when disabled.
     void prof_request_begin();
     void prof_request_end(const char* label = nullptr);
+    // Persist current request's expert hit counts into the eprof file (opt-in via NC_EPROF_SAVE_EACH).
+    void save_eprof_now(bool reset_hits);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

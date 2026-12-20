@@ -3441,11 +3441,66 @@ void NcEngine::prof_request_begin() {
     if (nc_eprof_stats_each_enabled()) impl_->reset_moe_cache_stats();
 }
 
+void NcEngine::save_eprof_now(bool reset_hits) {
+    if (!impl_) return;
+    if (impl_->eprof_path.empty() || cfg_.num_moe_layers <= 0 || cfg_.num_experts <= 0) return;
+    std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
+    std::vector<uint64_t> merged_mtp;
+    Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged, &merged_mtp);
+    bool any_new = false;
+    int moe_idx = 0;
+    for (auto& bw : impl_->blocks) {
+        if (bw.spec.ffn != FfnKind::MOE) continue;
+        if (moe_idx < cfg_.num_moe_layers && bw.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
+            for (int e = 0; e < cfg_.num_experts; ++e) {
+                const uint64_t h = bw.moe.profile_hits[(size_t)e];
+                if (h > 0) any_new = true;
+                uint64_t& dst = merged[(size_t)moe_idx * cfg_.num_experts + e];
+                dst = (dst * 7u) / 8u + h;
+            }
+        }
+        moe_idx++;
+    }
+    bool write_mtp = !merged_mtp.empty();
+    if (impl_->mtp.loaded && impl_->mtp.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
+        if (merged_mtp.size() != (size_t)cfg_.num_experts)
+            merged_mtp.assign((size_t)cfg_.num_experts, 0);
+        for (int e = 0; e < cfg_.num_experts; ++e) {
+            const uint64_t h = impl_->mtp.moe.profile_hits[(size_t)e];
+            if (h > 0) any_new = true;
+            uint64_t& dst = merged_mtp[(size_t)e];
+            dst = (dst * 7u) / 8u + h;
+        }
+        write_mtp = true;
+    }
+    if (any_new) {
+        Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged,
+                               write_mtp ? merged_mtp.data() : nullptr);
+        std::fprintf(stderr, "[nc eprof] request-end profile save: %d trunk layers%s\n",
+                     cfg_.num_moe_layers, write_mtp ? " + MTP" : "");
+        std::fflush(stderr);
+    }
+    if (reset_hits) {
+        for (auto& bw : impl_->blocks) {
+            if (bw.spec.ffn == FfnKind::MOE && bw.moe.profile_hits.size() == (size_t)cfg_.num_experts)
+                std::fill(bw.moe.profile_hits.begin(), bw.moe.profile_hits.end(), 0);
+        }
+        if (impl_->mtp.loaded && impl_->mtp.moe.profile_hits.size() == (size_t)cfg_.num_experts)
+            std::fill(impl_->mtp.moe.profile_hits.begin(), impl_->mtp.moe.profile_hits.end(), 0);
+    }
+}
+
 void NcEngine::prof_request_end(const char* label) {
     if (!impl_) return;
     nc_prof_request_end(label);
     if (nc_eprof_stats_each_enabled())
         impl_->print_expert_cache_stats(placement_.eprof_loaded, true, placement_.eprof_mtp_loaded);
+    static const bool save_each = []() {
+        const char* v = std::getenv("NC_EPROF_SAVE_EACH");
+        if (!v || !*v) return false;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+    }();
+    if (save_each) save_eprof_now(true);
 }
 
 NcHostLink nc_probe_host_link(int dev) {
