@@ -75,6 +75,21 @@ static bool nc_env_truthy(const char* v) {
            std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
 }
 
+// Opt-in GDP prefill conv1d+SiLU / split-6 v2 (NC_GDP_CONV_V2=1): default off -> original kernels.
+// Enabled path: T-parallel conv1d+SiLU (optionally reading q/k/v directly from the fused row), vectorized
+// split_6, and a vectorized gate/decay/beta-only tail split. T < NC_GDP_CONV_V2_MIN_T stays on the original path.
+bool nc_gdp_conv_v2_enabled() {
+    static const bool enabled = []() {
+        const bool on = nc_env_truthy(std::getenv("NC_GDP_CONV_V2"));
+        std::fprintf(stderr, "[nc] GDP conv/split v2 (NC_GDP_CONV_V2): %s\n",
+                     on ? "enabled (conv T-parallel T>=16, fused qkv direct read, vectorized split)"
+                        : "disabled (default original kernels)");
+        std::fflush(stderr);
+        return on;
+    }();
+    return enabled;
+}
+
 // Opt-in prefill DSA Top-K v2 (NC_DSA_TOPK_V2=1): default off, old 4-pass radix stays default.
 static bool nc_dsa_topk_v2_enabled() {
     static int requested_cache = -1;
@@ -878,12 +893,114 @@ __global__ void k_split_6_bf16(const __nv_bfloat16* __restrict__ fused,
     o5[(int64_t)t * d5 + c] = v;
 }
 
+// NC_GDP_CONV_V2: row-vectorized split-6. One row per blockIdx.x, 4 uint4 (8 bf16) copies per thread.
+// Requires total_d and all six segment lengths to be multiples of 8 and 16-byte aligned buffers.
+__global__ void k_split_6_bf16_v2(const __nv_bfloat16* __restrict__ fused,
+                                  __nv_bfloat16* __restrict__ o0, int d0,
+                                  __nv_bfloat16* __restrict__ o1, int d1,
+                                  __nv_bfloat16* __restrict__ o2, int d2,
+                                  __nv_bfloat16* __restrict__ o3, int d3,
+                                  __nv_bfloat16* __restrict__ o4, int d4,
+                                  __nv_bfloat16* __restrict__ o5, int d5,
+                                  int T, int total_d) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const int row_vecs = total_d >> 3;
+    const int v0 = d0 >> 3;
+    const int v1 = v0 + (d1 >> 3);
+    const int v2 = v1 + (d2 >> 3);
+    const int v3 = v2 + (d3 >> 3);
+    const int v4 = v3 + (d4 >> 3);
+    constexpr int ITERS = 4;
+    const int base_v = (int)blockIdx.y * ((int)blockDim.x * ITERS) + (int)threadIdx.x;
+    const uint4* src = reinterpret_cast<const uint4*>(fused + (int64_t)t * total_d);
+    #pragma unroll
+    for (int j = 0; j < ITERS; ++j) {
+        const int v = base_v + j * (int)blockDim.x;
+        if (v >= row_vecs) break;
+        const uint4 val = src[v];
+        if (v < v0) reinterpret_cast<uint4*>(o0 + (int64_t)t * d0)[v] = val;
+        else if (v < v1) reinterpret_cast<uint4*>(o1 + (int64_t)t * d1)[v - v0] = val;
+        else if (v < v2) reinterpret_cast<uint4*>(o2 + (int64_t)t * d2)[v - v1] = val;
+        else if (v < v3) reinterpret_cast<uint4*>(o3 + (int64_t)t * d3)[v - v2] = val;
+        else if (v < v4) reinterpret_cast<uint4*>(o4 + (int64_t)t * d4)[v - v3] = val;
+        else reinterpret_cast<uint4*>(o5 + (int64_t)t * d5)[v - v4] = val;
+    }
+}
+
+// NC_GDP_CONV_V2: copy only the gate/decay/beta tail of each fused row (q/k/v are read in place by conv v2).
+__global__ void k_split_gdp_tail_bf16_v2(const __nv_bfloat16* __restrict__ fused,
+                                         int qkv_off, int row_stride,
+                                         __nv_bfloat16* __restrict__ og, int dg,
+                                         __nv_bfloat16* __restrict__ od, int dd,
+                                         __nv_bfloat16* __restrict__ ob, int db,
+                                         int T) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const int vg = dg >> 3;
+    const int vgd = vg + (dd >> 3);
+    const int total_v = vgd + (db >> 3);
+    const uint4* src = reinterpret_cast<const uint4*>(fused + (int64_t)t * row_stride + qkv_off);
+    for (int v = (int)threadIdx.x; v < total_v; v += (int)blockDim.x) {
+        const uint4 val = src[v];
+        if (v < vg) reinterpret_cast<uint4*>(og + (int64_t)t * dg)[v] = val;
+        else if (v < vgd) reinterpret_cast<uint4*>(od + (int64_t)t * dd)[v - vg] = val;
+        else reinterpret_cast<uint4*>(ob + (int64_t)t * db)[v - vgd] = val;
+    }
+}
+
+__global__ void k_split_gdp_tail_bf16_v2_scalar(const __nv_bfloat16* __restrict__ fused,
+                                                int qkv_off, int row_stride,
+                                                __nv_bfloat16* __restrict__ og, int dg,
+                                                __nv_bfloat16* __restrict__ od, int dd,
+                                                __nv_bfloat16* __restrict__ ob, int db,
+                                                int T) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const __nv_bfloat16* src = fused + (int64_t)t * row_stride + qkv_off;
+    const int n = dg + dd + db;
+    for (int c = (int)threadIdx.x; c < n; c += (int)blockDim.x) {
+        const __nv_bfloat16 v = src[c];
+        if (c < dg) og[(int64_t)t * dg + c] = v;
+        else if (c < dg + dd) od[(int64_t)t * dd + (c - dg)] = v;
+        else ob[(int64_t)t * db + (c - dg - dd)] = v;
+    }
+}
+
+void nc_split_gdp_gdb_bf16(const __nv_bfloat16* fused, int qkv_off, int row_stride,
+                           __nv_bfloat16* og, int dg, __nv_bfloat16* od, int dd,
+                           __nv_bfloat16* ob, int db, int T, cudaStream_t stream) {
+    if (T <= 0) return;
+    const bool vec_ok = ((row_stride & 7) == 0) && ((qkv_off & 7) == 0) && ((dg & 7) == 0) &&
+                        ((dd & 7) == 0) && ((db & 7) == 0) &&
+                        (((uintptr_t)fused | (uintptr_t)og | (uintptr_t)od | (uintptr_t)ob) & 15u) == 0;
+    if (vec_ok) {
+        k_split_gdp_tail_bf16_v2<<<T, 256, 0, stream>>>(fused, qkv_off, row_stride, og, dg, od, dd, ob, db, T);
+    } else {
+        k_split_gdp_tail_bf16_v2_scalar<<<T, 256, 0, stream>>>(fused, qkv_off, row_stride, og, dg, od, dd, ob, db, T);
+    }
+}
+
 void nc_split_6_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0, __nv_bfloat16* o1, int d1,
                      __nv_bfloat16* o2, int d2, __nv_bfloat16* o3, int d3,
                      __nv_bfloat16* o4, int d4, __nv_bfloat16* o5, int d5,
                      int T, cudaStream_t stream) {
     int total_d = d0 + d1 + d2 + d3 + d4 + d5;
+    if (nc_gdp_conv_v2_enabled() && T >= NC_GDP_CONV_V2_MIN_T) {
+        const bool vec_ok = ((total_d & 7) == 0) && ((d0 & 7) == 0) && ((d1 & 7) == 0) &&
+                            ((d2 & 7) == 0) && ((d3 & 7) == 0) && ((d4 & 7) == 0) && ((d5 & 7) == 0) &&
+                            (((uintptr_t)fused | (uintptr_t)o0 | (uintptr_t)o1 | (uintptr_t)o2 |
+                              (uintptr_t)o3 | (uintptr_t)o4 | (uintptr_t)o5) & 15u) == 0;
+        if (vec_ok) {
+            const int row_vecs = total_d >> 3;
+            const int tiles = (row_vecs + (256 * 4) - 1) / (256 * 4);
+            dim3 grid((unsigned)T, (unsigned)tiles);
+            k_split_6_bf16_v2<<<grid, 256, 0, stream>>>(
+                fused, o0, d0, o1, d1, o2, d2, o3, d3, o4, d4, o5, d5, T, total_d);
+            return;
+        }
+    }
     int64_t total = (int64_t)T * total_d;
     k_split_6_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(
         fused, o0, d0, o1, d1, o2, d2, o3, d3, o4, d4, o5, d5, T, total_d);
@@ -1775,17 +1892,179 @@ __global__ void k_gdp_conv1d_silu_qkv(
     st[2] = nc_f32_to_bf16_dev(s2);
 }
 
+// ---- NC_GDP_CONV_V2: T-parallel GDP q/k/v conv1d + SiLU ----
+// Each thread owns 1 channel (VEC2=false) or 2 adjacent channels (VEC2=true) of q/k/v and walks a
+// CHUNK_T-token tile. Only the first tile reads conv_state; tiles with t0>0 seed s0..s2 from
+// in[t0-3..t0-1]. The first tile (same block that read the old state, so no cross-block race) writes the
+// final 3-token conv_state. Per-channel arithmetic uses the exact same bf16->f32 conversion + fmaf nesting
+// + d_silu + f32->bf16 conversion as k_gdp_conv1d_silu_qkv.
+template <bool VEC2>
+__global__ void k_gdp_conv1d_silu_qkv_v2(
+    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq, int64_t q_stride, __nv_bfloat16* __restrict__ q_hist,
+    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk, int64_t k_stride, __nv_bfloat16* __restrict__ k_hist,
+    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv, int64_t v_stride, __nv_bfloat16* __restrict__ v_hist,
+    int T) {
+    constexpr int U = VEC2 ? 2 : 1;
+    constexpr int CHUNK_T = 32;
+    const int uq = VEC2 ? (dq >> 1) : dq;
+    const int uk = VEC2 ? (dk >> 1) : dk;
+    const int uv = VEC2 ? (dv >> 1) : dv;
+    const int g = (int)(blockIdx.y * blockDim.x + threadIdx.x);
+    const __nv_bfloat16* in;
+    __nv_bfloat16* out;
+    __nv_bfloat16* st;
+    __nv_bfloat16* hist;
+    const __nv_bfloat16* w;
+    int C;
+    int64_t in_stride;
+    int c;
+    if (g < uq) {
+        in = q_in; out = q_out; st = q_st; w = q_w; hist = q_hist; C = dq; in_stride = q_stride; c = g * U;
+    } else if (g < uq + uk) {
+        in = k_in; out = k_out; st = k_st; w = k_w; hist = k_hist; C = dk; in_stride = k_stride; c = (g - uq) * U;
+    } else if (g < uq + uk + uv) {
+        in = v_in; out = v_out; st = v_st; w = v_w; hist = v_hist; C = dv; in_stride = v_stride; c = (g - uq - uk) * U;
+    } else {
+        return;
+    }
+
+    const int t0 = (int)blockIdx.x * CHUNK_T;
+    if (t0 >= T) return;
+    const int t_end = (t0 + CHUNK_T < T) ? (t0 + CHUNK_T) : T;
+
+    const __nv_bfloat16* wp = w + (int64_t)c * 4;
+    float w0[U], w1[U], w2[U], w3[U];
+    float s0[U], s1[U], s2[U];
+    #pragma unroll
+    for (int j = 0; j < U; ++j) {
+        w0[j] = nc_bf16_to_f32_dev(wp[j * 4 + 0]);
+        w1[j] = nc_bf16_to_f32_dev(wp[j * 4 + 1]);
+        w2[j] = nc_bf16_to_f32_dev(wp[j * 4 + 2]);
+        w3[j] = nc_bf16_to_f32_dev(wp[j * 4 + 3]);
+    }
+    if (t0 == 0) {
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            const __nv_bfloat16* sp = st + (int64_t)(c + j) * 3;
+            s0[j] = nc_bf16_to_f32_dev(sp[0]);
+            s1[j] = nc_bf16_to_f32_dev(sp[1]);
+            s2[j] = nc_bf16_to_f32_dev(sp[2]);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            const int cj = c + j;
+            s0[j] = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 3) * in_stride + cj]);
+            s1[j] = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 2) * in_stride + cj]);
+            s2[j] = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 1) * in_stride + cj]);
+        }
+    }
+
+    for (int t = t0; t < t_end; ++t) {
+        if constexpr (VEC2) {
+            const uint32_t xb = *reinterpret_cast<const uint32_t*>(in + (int64_t)t * in_stride + c);
+            const float2 xf = nc_bf162_to_f32x2_dev(xb);
+            const float x0 = xf.x, x1 = xf.y;
+            const float y0 = fmaf(s0[0], w0[0], fmaf(s1[0], w1[0], fmaf(s2[0], w2[0], x0 * w3[0])));
+            const float y1 = fmaf(s0[1], w0[1], fmaf(s1[1], w1[1], fmaf(s2[1], w2[1], x1 * w3[1])));
+            *reinterpret_cast<uint32_t*>(out + (int64_t)t * C + c) =
+                nc_f32x2_to_bf162_bits(d_silu(y0), d_silu(y1));
+            s0[0] = s1[0]; s1[0] = s2[0]; s2[0] = x0;
+            s0[1] = s1[1]; s1[1] = s2[1]; s2[1] = x1;
+        } else {
+            const float x = nc_bf16_to_f32_dev(in[(int64_t)t * in_stride + c]);
+            const float y = fmaf(s0[0], w0[0], fmaf(s1[0], w1[0], fmaf(s2[0], w2[0], x * w3[0])));
+            out[(int64_t)t * C + c] = nc_f32_to_bf16_dev(d_silu(y));
+            s0[0] = s1[0]; s1[0] = s2[0]; s2[0] = x;
+        }
+        if (hist != nullptr) {
+            __nv_bfloat16* ht = hist + ((int64_t)t * C + c) * 3;
+            #pragma unroll
+            for (int j = 0; j < U; ++j) {
+                ht[j * 3 + 0] = nc_f32_to_bf16_dev(s0[j]);
+                ht[j * 3 + 1] = nc_f32_to_bf16_dev(s1[j]);
+                ht[j * 3 + 2] = nc_f32_to_bf16_dev(s2[j]);
+            }
+        }
+    }
+    if ((int)blockIdx.x == 0) {
+        #pragma unroll
+        for (int j = 0; j < U; ++j) {
+            __nv_bfloat16* sp = st + (int64_t)(c + j) * 3;
+            if (T <= CHUNK_T) {
+                sp[0] = nc_f32_to_bf16_dev(s0[j]);
+                sp[1] = nc_f32_to_bf16_dev(s1[j]);
+                sp[2] = nc_f32_to_bf16_dev(s2[j]);
+            } else {
+                const int cj = c + j;
+                sp[0] = in[(int64_t)(T - 3) * in_stride + cj];
+                sp[1] = in[(int64_t)(T - 2) * in_stride + cj];
+                sp[2] = in[(int64_t)(T - 1) * in_stride + cj];
+            }
+        }
+    }
+}
+
+static void nc_gdp_conv1d_silu_qkv_v2_launch(
+    const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq, int64_t q_stride,
+    const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk, int64_t k_stride,
+    const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int64_t v_stride,
+    int T, cudaStream_t stream,
+    __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
+    if (T <= 0) return;
+    const bool vec2 = ((dq | dk | dv) & 1) == 0 &&
+                      ((q_stride | k_stride | v_stride) & 1) == 0 &&
+                      (((uintptr_t)q_in | (uintptr_t)k_in | (uintptr_t)v_in |
+                        (uintptr_t)q_out | (uintptr_t)k_out | (uintptr_t)v_out) & 3u) == 0;
+    const int tot_units = vec2 ? ((dq + dk + dv) >> 1) : (dq + dk + dv);
+    const int gy = (tot_units + 255) / 256;
+    const int gx = (T + 31) / 32;
+    dim3 grid((unsigned)gx, (unsigned)gy);
+    if (vec2) {
+        k_gdp_conv1d_silu_qkv_v2<true><<<grid, 256, 0, stream>>>(
+            q_in, q_out, q_st, q_w, dq, q_stride, q_hist,
+            k_in, k_out, k_st, k_w, dk, k_stride, k_hist,
+            v_in, v_out, v_st, v_w, dv, v_stride, v_hist, T);
+    } else {
+        k_gdp_conv1d_silu_qkv_v2<false><<<grid, 256, 0, stream>>>(
+            q_in, q_out, q_st, q_w, dq, q_stride, q_hist,
+            k_in, k_out, k_st, k_w, dk, k_stride, k_hist,
+            v_in, v_out, v_st, v_w, dv, v_stride, v_hist, T);
+    }
+}
+
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
+    if (nc_gdp_conv_v2_enabled() && T >= NC_GDP_CONV_V2_MIN_T &&
+        q_hist == nullptr && k_hist == nullptr && v_hist == nullptr) {
+        nc_gdp_conv1d_silu_qkv_v2_launch(
+            q_in, q_out, q_st, q_w, dq, dq,
+            k_in, k_out, k_st, k_w, dk, dk,
+            v_in, v_out, v_st, v_w, dv, dv,
+            T, stream, nullptr, nullptr, nullptr);
+        return;
+    }
     int tot = dq + dk + dv;
     ncpdl::launch(k_gdp_conv1d_silu_qkv, dim3((tot + 255) / 256), dim3(256), 0, stream,
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
         v_in, v_out, v_st, v_w, dv,
         T, q_hist, k_hist, v_hist);
+}
+
+void nc_gdp_conv1d_silu_qkv_v2_strided(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq, int q_in_stride,
+                                       const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk, int k_in_stride,
+                                       const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int v_in_stride,
+                                       int T, cudaStream_t stream,
+                                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
+    nc_gdp_conv1d_silu_qkv_v2_launch(
+        q_in, q_out, q_st, q_w, dq, (int64_t)q_in_stride,
+        k_in, k_out, k_st, k_w, dk, (int64_t)k_in_stride,
+        v_in, v_out, v_st, v_w, dv, (int64_t)v_in_stride,
+        T, stream, q_hist, k_hist, v_hist);
 }
 
 
