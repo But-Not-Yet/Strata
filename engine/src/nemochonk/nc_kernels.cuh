@@ -293,11 +293,12 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens (scalar / CUDA TC path); 1..16 on the HIP f16 WMMA path
+    int32_t count;        // 1..8 tokens (scalar / CUDA TC path); 1..16 on the HIP f16 WMMA path; 1..32 with NC_HIP_WMMA_GROUPED32=1
 };
 
-// HIP (gfx11/gfx12) f16 WMMA experiments: env-gated in nc_kernels.cu (NC_HIP_WMMA_GROUPED, NC_HIP_DSA_WMMA).
+// HIP (gfx11/gfx12) f16 WMMA experiments: env-gated in nc_kernels.cu (NC_HIP_WMMA_GROUPED, NC_HIP_WMMA_GROUPED32, NC_HIP_DSA_WMMA).
 bool nc_hip_wmma_grouped_enabled();
+bool nc_hip_wmma_grouped32_enabled();
 bool nc_hip_dsa_wmma_enabled();
 
 void nc_mxfp4_w1_act_grouped(
