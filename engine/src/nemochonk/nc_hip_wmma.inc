@@ -57,16 +57,21 @@ __device__ __forceinline__ void ncww_decode8(ncww_frag& b, int off, uint32_t p, 
 }
 
 // 8 BF16 values packed in uint4 (low half first) -> 8 f16 halves.
+// Clamp to the finite f16 range so a large BF16 activation cannot turn into Inf/NaN in the WMMA path.
+__device__ __forceinline__ _Float16 ncww_f32_to_h8_clamped(float x) {
+    return (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
 __device__ __forceinline__ ncww_h8 ncww_bf16x8_to_h8(uint4 v) {
     const float2 p0 = nc_bf162_to_f32x2_dev(v.x);
     const float2 p1 = nc_bf162_to_f32x2_dev(v.y);
     const float2 p2 = nc_bf162_to_f32x2_dev(v.z);
     const float2 p3 = nc_bf162_to_f32x2_dev(v.w);
     ncww_h8 h;
-    h[0] = (_Float16)p0.x; h[1] = (_Float16)p0.y;
-    h[2] = (_Float16)p1.x; h[3] = (_Float16)p1.y;
-    h[4] = (_Float16)p2.x; h[5] = (_Float16)p2.y;
-    h[6] = (_Float16)p3.x; h[7] = (_Float16)p3.y;
+    h[0] = ncww_f32_to_h8_clamped(p0.x); h[1] = ncww_f32_to_h8_clamped(p0.y);
+    h[2] = ncww_f32_to_h8_clamped(p1.x); h[3] = ncww_f32_to_h8_clamped(p1.y);
+    h[4] = ncww_f32_to_h8_clamped(p2.x); h[5] = ncww_f32_to_h8_clamped(p2.y);
+    h[6] = ncww_f32_to_h8_clamped(p3.x); h[7] = ncww_f32_to_h8_clamped(p3.y);
     return h;
 }
 #endif  // NC_HIP_WMMA_DEV
@@ -138,8 +143,13 @@ __global__ void __launch_bounds__(256) k_mxfp4_w1_hip_wmma(
                     ncww_decode8(b, 8, p2.y, sc_half);
 #endif
                 } else {
+#if defined(__GFX12__)
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) b[i] = (_Float16)0;
+#else
                     #pragma unroll
                     for (int i = 0; i < 16; ++i) b[i] = (_Float16)0;
+#endif
                 }
                 const ncww_frag a = ncww_load_frag(xs, XS, n, tt * 16, hh);
                 acc = ncww_wmma(a, b, acc);
@@ -238,8 +248,13 @@ __global__ void __launch_bounds__(256) k_mxfp4_w2_hip_wmma(
                     ncww_decode8(b, 8, p2.y, sc_half);
 #endif
                 } else {
+#if defined(__GFX12__)
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) b[i] = (_Float16)0;
+#else
                     #pragma unroll
                     for (int i = 0; i < 16; ++i) b[i] = (_Float16)0;
+#endif
                 }
                 const ncww_frag a = ncww_load_frag(xs, XS, n, tt * 16, hh);
                 acc = ncww_wmma(a, b, acc);

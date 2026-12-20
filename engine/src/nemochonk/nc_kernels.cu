@@ -77,20 +77,21 @@ static bool nc_env_truthy(const char* v) {
 
 bool nc_hip_wmma_grouped_enabled() {
 #if defined(STRATA_USE_HIP)
-    static int cached = -1;
-    if (cached >= 0) return cached == 1;
-    const char* v = std::getenv("NC_HIP_WMMA_GROUPED");
-    if (!v || !*v) v = std::getenv("NC_HIP_WMMA");  // short alias
-    const bool requested = nc_env_truthy(v);
-    bool ok = false;
-    if (requested) {
-        ok = nc_hip_wmma_arch_ok();
-        if (!ok) {
-            std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED requested but this device has no f16 WMMA path; keeping scalar grouped experts\n");
-        }
+    static int requested_cache = -1;
+    if (requested_cache < 0) {
+        const char* v = std::getenv("NC_HIP_WMMA_GROUPED");
+        if (!v || !*v) v = std::getenv("NC_HIP_WMMA");  // short alias
+        requested_cache = nc_env_truthy(v) ? 1 : 0;
     }
-    cached = ok ? 1 : 0;
-    if (ok) std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts enabled (W1/W2, up to 16 tokens/group)\n");
+    if (!requested_cache) return false;
+    // Per-device answer (mixed-arch machines); warning/log once per process.
+    const bool ok = nc_hip_wmma_arch_ok();
+    static int logged = 0;
+    if (logged == 0) {
+        logged = 1;
+        if (ok) std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts enabled (W1/W2, up to 16 tokens/group)\n");
+        else std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED requested but this device has no f16 WMMA path; keeping scalar grouped experts\n");
+    }
     return ok;
 #else
     return false;
@@ -99,14 +100,19 @@ bool nc_hip_wmma_grouped_enabled() {
 
 bool nc_hip_dsa_wmma_enabled() {
 #if defined(STRATA_USE_HIP)
-    static int cached = -1;
-    if (cached >= 0) return cached == 1;
-    const char* v = std::getenv("NC_HIP_DSA_WMMA");
-    // Default on for supported AMD archs (gfx11/gfx12); NC_HIP_DSA_WMMA=0 turns it off.
-    const bool requested = (v && *v) ? nc_env_truthy(v) : true;
-    const bool ok = requested && nc_hip_wmma_arch_ok();
-    cached = ok ? 1 : 0;
-    if (ok) std::fprintf(stderr, "[nc] HIP f16 WMMA DSA indexer enabled for T>=16\n");
+    static int requested_cache = -1;
+    if (requested_cache < 0) {
+        const char* v = std::getenv("NC_HIP_DSA_WMMA");
+        // Default on for supported AMD archs (gfx11/gfx12); NC_HIP_DSA_WMMA=0 turns it off.
+        requested_cache = ((v && *v) ? nc_env_truthy(v) : true) ? 1 : 0;
+    }
+    if (!requested_cache) return false;
+    const bool ok = nc_hip_wmma_arch_ok();
+    static int logged = 0;
+    if (ok && logged == 0) {
+        logged = 1;
+        std::fprintf(stderr, "[nc] HIP f16 WMMA DSA indexer enabled for T>=16\n");
+    }
     return ok;
 #else
     return false;
