@@ -135,6 +135,23 @@ struct HostExpertSlice {
     size_t nbytes = 0;
 };
 
+// Opt-in per-layer expert cache counters (NC_EPROF_STATS / NC_PROF). Kept in MoeLayerWeights so the
+// router/dispatch paths in sync_and_dispatch_moe / finish_moe_routed can update them without extra lookups.
+struct MoeCacheStats {
+    uint64_t lookups = 0;             // total valid expert lookups in this MoE layer
+    uint64_t vram_hits = 0;           // hits served from GPU0 VRAM slots
+    uint64_t vram_static_hits = 0;    // GPU0 hits whose slot still holds its initial load-time occupant
+    uint64_t vram_promoted_hits = 0;  // GPU0 hits whose slot was overwritten by a dynamic LRU promotion
+    uint64_t peer_hits = 0;           // hits served from peer GPU slots (always initial/static placement)
+    uint64_t init_set_hits = 0;       // hits on any expert placed at load time (eprof/load-order initial set)
+    uint64_t cpu_misses = 0;          // lookups served by CPU host arena (cold)
+    uint64_t promote_candidates = 0;  // candidate entries queued for LRU promotion
+    uint64_t promotions_launched = 0; // promotion copies actually launched
+    uint64_t promotions_completed = 0;// promotion copies committed (slot_to_expert updated)
+    uint64_t evictions = 0;           // promotions that replaced a resident expert
+    uint64_t empty_slot_fills = 0;    // promotions that filled a non-resident slot
+};
+
 struct MoeLayerWeights {
     float*         d_shortcut_read_logit = nullptr;
     __nv_bfloat16* shortcut_pre_norm = nullptr;
@@ -185,6 +202,40 @@ struct MoeLayerWeights {
     int  promo_cands[MAX_PROMO_BATCH] = {};
     int  promo_slots[MAX_PROMO_BATCH] = {};
     cudaEvent_t promo_ev = nullptr;
+
+    // Per-layer expert cache stats (default off; zero overhead path: single bool check).
+    MoeCacheStats cache_stats;
+    bool cache_stats_on = false;
+    std::vector<uint8_t> slot_is_static;      // [vram_slots] 1 = initial load-time occupant still resident
+    std::vector<uint8_t> expert_in_init_set;  // [E] 1 = expert was placed at load time (GPU0 or peer)
+    int moe_layer_index = -1;                 // block MoE layer index, -1 for MTP
+
+    void init_cache_stats(const std::vector<bool>& in_vram, const std::vector<bool>& in_peer, int E) {
+        cache_stats = MoeCacheStats{};
+        cache_stats_on = nc_eprof_stats_enabled();
+        if (!cache_stats_on) return;
+        slot_is_static.assign((size_t)vram_slots, 1);
+        expert_in_init_set.assign((size_t)E, 0);
+        for (int e = 0; e < E; ++e) {
+            const bool in_v = (size_t)e < in_vram.size() && in_vram[(size_t)e];
+            const bool in_p = (size_t)e < in_peer.size() && in_peer[(size_t)e];
+            if (in_v || in_p) expert_in_init_set[(size_t)e] = 1;
+        }
+    }
+    void note_vram_hit(int slot, int e) {
+        cache_stats.vram_hits++;
+        if (slot >= 0 && (size_t)slot < slot_is_static.size() && slot_is_static[(size_t)slot])
+            cache_stats.vram_static_hits++;
+        else
+            cache_stats.vram_promoted_hits++;
+        if (e >= 0 && (size_t)e < expert_in_init_set.size() && expert_in_init_set[(size_t)e])
+            cache_stats.init_set_hits++;
+    }
+    void note_peer_hit(int e) {
+        cache_stats.peer_hits++;
+        (void)e;
+        cache_stats.init_set_hits++;  // peer slots are load-time static placement by construction
+    }
 
     const uint8_t* host_w1_p(int e) const { return host_arena.get() + slices[(size_t)e].w1_off; }
     const uint8_t* host_w1_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s1_off) : nullptr; }
@@ -818,6 +869,8 @@ struct NcEngine::Impl {
                         mp->slot_to_expert[(size_t)s] = -1;
                     }
                     mp->slot_last_use[(size_t)s] = 0;
+                    if (mp->cache_stats_on && (size_t)s < mp->slot_is_static.size())
+                        mp->slot_is_static[(size_t)s] = 0;
                 }
             }
             mp->vram_slots = new_sl;
@@ -898,6 +951,10 @@ struct NcEngine::Impl {
                         mp->expert_to_slot[(size_t)c] = sl;
                         mp->slot_to_expert[(size_t)sl] = c;
                         mp->slot_last_use[(size_t)sl] = ++mp->lru_clock;
+                        if (mp->cache_stats_on) {
+                            if ((size_t)sl < mp->slot_is_static.size()) mp->slot_is_static[(size_t)sl] = 0;
+                            mp->cache_stats.promotions_completed++;
+                        }
                     }
                 }
                 mp->promo_in_flight = false;
@@ -1411,6 +1468,7 @@ struct NcEngine::Impl {
         nc_assign_vram_peer_slots(mxfp4_ids, m.vram_slots, m.peer_vram_slots, hot_counts != nullptr,
                                   m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
                                   m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
+        m.init_cache_stats(in_vram, in_peer, E);
         m.lru_clock = 1;
 
         if (m.vram_slots > 0 && !m.d_expert_pool) {
@@ -1964,6 +2022,7 @@ struct NcEngine::Impl {
         nc_assign_vram_peer_slots(exp_order, m.vram_slots, m.peer_vram_slots, hot_counts != nullptr,
                                   m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
                                   m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
+        m.init_cache_stats(in_vram, in_peer, E);
         m.lru_clock = 1;
 
         if (m.vram_slots > 0 && !m.d_expert_pool) {
@@ -2314,6 +2373,10 @@ struct NcEngine::Impl {
                 m.expert_to_slot[(size_t)c] = sl;
                 m.slot_to_expert[(size_t)sl] = c;
                 m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
+                if (m.cache_stats_on) {
+                    if (sl >= 0 && (size_t)sl < m.slot_is_static.size()) m.slot_is_static[(size_t)sl] = 0;
+                    m.cache_stats.promotions_completed++;
+                }
             }
             m.promo_in_flight = false;
             m.promo_count = 0;
@@ -2371,8 +2434,8 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, ffn_in, m.shared_w1, g.d_shared_inter, T, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
         uint8_t* sh_q8 = (T <= 6 && nc_qtype_is_kquant(m.shared_w2.qtype)) ? g.d_act_q8 : nullptr;
         nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)T * I, cfg.clamp_scale, g.stream, sh_q8, I);
-        nc_prof_mark(NC_PROF_MOE_SHARED, g.stream);
         nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
+        nc_prof_mark(NC_PROF_MOE_SHARED, g.stream);
     }
 
     // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
@@ -2384,7 +2447,7 @@ struct NcEngine::Impl {
         const int K = cfg.num_experts_per_tok;
 
         {
-            NcProfHostTimer prof_router_wait(NC_PROF_CPU_WAIT);
+            NcProfHostTimer prof_router_wait(NC_PROF_ROUTER_WAIT);
             cudaEventSynchronize(g.ev_router);
             prof_router_wait.stop();
         }
@@ -2444,6 +2507,7 @@ struct NcEngine::Impl {
                 if (e < 0 || e >= E) continue;
                 float wt = h_twts[k];
                 stats.total_expert_lookups++;
+                if (m.cache_stats_on) m.cache_stats.lookups++;
                 m.expert_hits[(size_t)e]++;
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                 int slot = m.expert_to_slot[(size_t)e];
@@ -2451,6 +2515,7 @@ struct NcEngine::Impl {
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
                 if (slot >= 0) {
                     stats.vram_expert_hits++;
+                    if (m.cache_stats_on) m.note_vram_hit(slot, e);
                     m.slot_last_use[(size_t)slot] = ++m.lru_clock;
                     if (hp) {
                         hp->w1_ptrs[gcnt] = m.gpu_w1_p(slot, m.eb);
@@ -2470,6 +2535,7 @@ struct NcEngine::Impl {
                     ++gcnt;
                 } else if (pslot >= 0) {
                     stats.peer_expert_hits++;
+                    if (m.cache_stats_on) m.note_peer_hit(e);
                     if (pp) {
                         pp->w1_ptrs[pcnt] = m.peer_w1_p(pslot, m.eb);
                         pp->s1_ptrs[pcnt] = m.peer_w1_s(pslot, m.eb);
@@ -2488,6 +2554,7 @@ struct NcEngine::Impl {
                     ++pcnt;
                 } else {
                     stats.cpu_expert_misses++;
+                    if (m.cache_stats_on) m.cache_stats.cpu_misses++;
                     CpuExpertGroup cg;
                     cg.fmt       = m.slices[(size_t)e].fmt;
                     cg.w1_qtype  = m.w1_qtype;
@@ -2504,6 +2571,7 @@ struct NcEngine::Impl {
                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
                         (int)m.expert_hits[(size_t)e] >= promote_thresh) {
                         plan.promote_candidates.push_back(e);
+                        if (m.cache_stats_on) m.cache_stats.promote_candidates++;
                     }
                 }
             }
@@ -2547,19 +2615,23 @@ struct NcEngine::Impl {
                     if (e < 0 || e >= E) continue;
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
+                    if (m.cache_stats_on) m.cache_stats.lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
                     if (slot >= 0) {
                         stats.vram_expert_hits++;
+                        if (m.cache_stats_on) m.note_vram_hit(slot, e);
                         m.slot_last_use[(size_t)slot] = ++m.lru_clock;
                         gpu_buckets[(size_t)e].push_back({t, wt});
                     } else if (pslot >= 0) {
                         stats.peer_expert_hits++;
+                        if (m.cache_stats_on) m.note_peer_hit(e);
                         peer_buckets[(size_t)e].push_back({t, wt});
                     } else {
                         stats.cpu_expert_misses++;
+                        if (m.cache_stats_on) m.cache_stats.cpu_misses++;
                         cpu_buckets[(size_t)e].push_back({t, wt});
                         if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
                             (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
@@ -2589,7 +2661,10 @@ struct NcEngine::Impl {
                     std::sort(hot.begin(), hot.end(),
                               [](const auto& a, const auto& b) { return a.first > b.first; });
                 }
-                for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
+                for (const auto& kv : hot) {
+                    plan.promote_candidates.push_back(kv.second);
+                    if (m.cache_stats_on) m.cache_stats.promote_candidates++;
+                }
             }
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
@@ -2856,6 +2931,8 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
+        // Host-side gap since the last GPU mark (planning / packet H2D) is separated from real GPU expert time.
+        nc_prof_mark(NC_PROF_GPU_IDLE, g.stream);
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
             const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
@@ -2980,7 +3057,7 @@ struct NcEngine::Impl {
                 nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
                 nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream);
             } else {
-                NcProfHostTimer prof_peer_wait(NC_PROF_CPU_WAIT);
+                NcProfHostTimer prof_peer_wait(NC_PROF_PEER_WAIT);
                 cudaEventSynchronize(peer.done_ev);
                 prof_peer_wait.stop();
                 cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out_ring[oslot], (size_t)n_lat * sizeof(float),
@@ -2991,21 +3068,30 @@ struct NcEngine::Impl {
             peer.out_ring_busy[oslot] = true;
         }
 
+        bool post_idle_marked = false;
+        auto mark_post_idle = [&]() {
+            if (!post_idle_marked) {
+                nc_prof_mark(NC_PROF_GPU_IDLE, g.stream);
+                post_idle_marked = true;
+            }
+        };
         if (!plan.cpu_groups.empty()) {
             float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
             if (plan.cpu_async_started) {
                 NcProfHostTimer prof_cpu_wait(NC_PROF_CPU_WAIT);
                 cpu_pool->wait_groups_async();
                 prof_cpu_wait.stop();
+                mark_post_idle();
                 plan.cpu_async_started = false;
             } else {
                 const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
                 const size_t lat_off = sd2h ? (single_d2h_ids_bytes(T, cfg.num_experts_per_tok) + single_d2h_wts_bytes(T, cfg.num_experts_per_tok)) : 0u;
                 const float* h_lat_sync = sd2h ? reinterpret_cast<const float*>(g.h_router_d2h + lat_off) : g.h_latent_in;
-                NcProfHostTimer prof_cpu_run(NC_PROF_CPU_WAIT);
+                NcProfHostTimer prof_cpu_run(NC_PROF_CPU_EXPERT_RUN);
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
                 prof_cpu_run.stop();
+                mark_post_idle();
             }
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                             cudaMemcpyHostToDevice, g.stream);
@@ -3013,10 +3099,12 @@ struct NcEngine::Impl {
             g.cpu_ring_busy[plan.cpu_slot] = true;
             nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
         }
+        mark_post_idle();
 
         uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
         nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);
         nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
+        nc_prof_mark(NC_PROF_MOE_UP, g.stream);
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
         if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
@@ -3048,6 +3136,11 @@ struct NcEngine::Impl {
                 }
                 if (victim_slot < 0) break;
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
+                if (m.cache_stats_on) {
+                    if (old_e >= 0) m.cache_stats.evictions++;
+                    else m.cache_stats.empty_slot_fills++;
+                    m.cache_stats.promotions_launched++;
+                }
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
                 std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
@@ -3120,6 +3213,87 @@ struct NcEngine::Impl {
                       bool is_speculative_draft = false) {
         run_mtp_batch(gl, cfg, &tok_id, prev_h, 1, out_h, overlap_cpu, promote_thresh, stats, is_speculative_draft);
     }
+
+    void reset_moe_cache_stats() {
+        for (auto& bw : blocks) {
+            if (bw.spec.ffn == FfnKind::MOE) bw.moe.cache_stats = MoeCacheStats{};
+        }
+        if (mtp.loaded) mtp.moe.cache_stats = MoeCacheStats{};
+    }
+
+    void print_expert_cache_stats(bool eprof_loaded, bool reset) {
+        if (!nc_eprof_stats_enabled()) return;
+        auto has_activity = [](const MoeCacheStats& cs) {
+            return cs.lookups || cs.promote_candidates || cs.promotions_launched ||
+                   cs.promotions_completed || cs.evictions || cs.empty_slot_fills;
+        };
+        bool any = false;
+        int n_moe_rows = 0;
+        for (auto& bw : blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            n_moe_rows++;
+            if (has_activity(bw.moe.cache_stats)) any = true;
+        }
+        if (mtp.loaded) {
+            n_moe_rows++;
+            if (has_activity(mtp.moe.cache_stats)) any = true;
+        }
+        if (!any) {
+            if (reset) reset_moe_cache_stats();
+            return;
+        }
+        std::fprintf(stderr,
+                     "[nc eprof] per-layer expert cache stats: %d MoE layer(s), eprof_loaded=%d "
+                     "(static_hit = GPU0 slot still holding initial load-time occupant; promoted_hit = GPU0 slot "
+                     "overwritten by dynamic LRU promotion; peer_hit = peer GPU static slots; init_hit = hit on "
+                     "any expert placed at load time)\n",
+                     n_moe_rows, (int)eprof_loaded);
+        std::fprintf(stderr,
+                     "  %-6s %10s %10s %10s %12s %9s %9s %10s %7s %16s %12s %11s\n",
+                     "layer", "lookups", "vram_hit", "static_hit", "promoted_hit", "peer_hit", "cpu_miss",
+                     "init_hit", "hit%", "cand/launch/done", "evict/fill", "gpu/peer_slots");
+        uint64_t tl = 0, tv = 0, tvs = 0, tvp = 0, tp = 0, ti = 0, tc = 0;
+        uint64_t tpc = 0, tpl = 0, tpd = 0, te = 0, tf = 0;
+        auto print_row = [&](const char* label, const MoeLayerWeights& m) {
+            const MoeCacheStats& cs = m.cache_stats;
+            const double hit_pct = cs.lookups > 0
+                ? (100.0 * (double)(cs.vram_hits + cs.peer_hits) / (double)cs.lookups) : 0.0;
+            std::fprintf(stderr,
+                         "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu %5d/%-5d\n",
+                         label, (unsigned long long)cs.lookups, (unsigned long long)cs.vram_hits,
+                         (unsigned long long)cs.vram_static_hits, (unsigned long long)cs.vram_promoted_hits,
+                         (unsigned long long)cs.peer_hits, (unsigned long long)cs.cpu_misses,
+                         (unsigned long long)cs.init_set_hits, hit_pct,
+                         (unsigned long long)cs.promote_candidates, (unsigned long long)cs.promotions_launched,
+                         (unsigned long long)cs.promotions_completed,
+                         (unsigned long long)cs.evictions, (unsigned long long)cs.empty_slot_fills,
+                         m.vram_slots, m.peer_vram_slots);
+            tl += cs.lookups; tv += cs.vram_hits; tvs += cs.vram_static_hits; tvp += cs.vram_promoted_hits;
+            tp += cs.peer_hits; ti += cs.init_set_hits; tc += cs.cpu_misses;
+            tpc += cs.promote_candidates; tpl += cs.promotions_launched; tpd += cs.promotions_completed;
+            te += cs.evictions; tf += cs.empty_slot_fills;
+        };
+        int moe_idx = 0;
+        for (auto& bw : blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            char lab[16];
+            std::snprintf(lab, sizeof(lab), "L%02d", moe_idx);
+            print_row(lab, bw.moe);
+            moe_idx++;
+        }
+        if (mtp.loaded) print_row("MTP", mtp.moe);
+        const double thit = tl > 0 ? (100.0 * (double)(tv + tp) / (double)tl) : 0.0;
+        std::fprintf(stderr,
+                     "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu\n",
+                     "TOTAL", (unsigned long long)tl, (unsigned long long)tv, (unsigned long long)tvs,
+                     (unsigned long long)tvp, (unsigned long long)tp, (unsigned long long)tc,
+                     (unsigned long long)ti, thit,
+                     (unsigned long long)tpc, (unsigned long long)tpl, (unsigned long long)tpd,
+                     (unsigned long long)te, (unsigned long long)tf);
+        std::fflush(stderr);
+        if (reset) reset_moe_cache_stats();
+    }
+
 };
 
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
@@ -3128,6 +3302,7 @@ NcEngine::~NcEngine() { unload(); }
 void NcEngine::unload() {
     if (!impl_) return;
     nc_prof_print_summary(true);
+    impl_->print_expert_cache_stats(placement_.eprof_loaded, true);
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
@@ -3188,6 +3363,19 @@ void NcEngine::unload() {
     impl_->prefix_kv.clear();
     cur_pos_ = 0;
     active_tokens_.clear();
+}
+
+void NcEngine::prof_request_begin() {
+    if (!impl_) return;
+    nc_prof_request_begin();
+    if (nc_eprof_stats_each_enabled()) impl_->reset_moe_cache_stats();
+}
+
+void NcEngine::prof_request_end(const char* label) {
+    if (!impl_) return;
+    nc_prof_request_end(label);
+    if (nc_eprof_stats_each_enabled())
+        impl_->print_expert_cache_stats(placement_.eprof_loaded, true);
 }
 
 NcHostLink nc_probe_host_link(int dev) {
@@ -4194,6 +4382,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
+            mp->moe_layer_index = mi;
             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
             const bool use_gguf_exp = (mp->gguf_src != nullptr);
@@ -5099,6 +5288,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     nc_prof_set_active(true);
+    const bool prof_wall_on = nc_prof_enabled();
+    std::chrono::steady_clock::time_point prof_wall_t0;
+    if (prof_wall_on) prof_wall_t0 = std::chrono::steady_clock::now();
     int done = 0;
     while (done < T) {
         nc_prof_chunk_begin();
@@ -5336,6 +5528,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
         nc_prof_chunk_end();
+    }
+    if (prof_wall_on) {
+        nc_prof_add_wall(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prof_wall_t0).count());
     }
     nc_prof_set_active(false);
     nc_prof_note_forward();

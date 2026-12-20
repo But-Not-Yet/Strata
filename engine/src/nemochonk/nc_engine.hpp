@@ -349,6 +349,9 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    // Opt-in profiling summaries / request boundaries (NC_PROF / NC_EPROF_STATS); no-op when disabled.
+    void prof_request_begin();
+    void prof_request_end(const char* label = nullptr);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

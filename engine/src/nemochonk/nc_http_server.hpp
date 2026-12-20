@@ -897,6 +897,7 @@ inline int run_openai_http_server(NcEngine& eng,
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
+        eng.prof_request_begin();
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
         if (cache_n < 0) {
@@ -1222,6 +1223,7 @@ inline int run_openai_http_server(NcEngine& eng,
             ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
         const double mtp_pct = st.mtp_drafted > 0
             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
+        eng.prof_request_end("http");
 
         std::ostringstream tail;
         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n

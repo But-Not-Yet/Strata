@@ -371,6 +371,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 continue;
             }
 
+            eng.prof_request_begin();
             std::string err;
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
@@ -544,7 +545,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     if (prefill_err || stopped_prefill) break;
                 }
-                if (prefill_err) continue;
+                if (prefill_err) { eng.prof_request_end("serve"); continue; }
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             } else {
@@ -619,7 +620,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
                     std::fflush(stdout);
                 }
-                if (prefill_err) continue;
+                if (prefill_err) { eng.prof_request_end("serve"); continue; }
 
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
@@ -635,6 +636,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             (unsigned long long)(pst.vram_expert_hits + pst.peer_expert_hits),
                             (unsigned long long)pst.total_expert_lookups);
                 std::fflush(stdout);
+                eng.prof_request_end("serve");
                 continue;
             }
             if (max_new == 0) {
@@ -644,6 +646,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             (unsigned long long)(pst.vram_expert_hits + pst.peer_expert_hits),
                             (unsigned long long)pst.total_expert_lookups);
                 std::fflush(stdout);
+                eng.prof_request_end("serve");
                 continue;
             }
             if (temp > 0.0f) {
@@ -727,7 +730,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                 }
             }
-            if (decode_err) continue;
+            if (decode_err) { eng.prof_request_end("serve"); continue; }
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
@@ -743,6 +746,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                         (unsigned long long)st.total_expert_lookups);
             std::fflush(stdout);
+            eng.prof_request_end("serve");
         }
     }
 
@@ -972,6 +976,7 @@ int main(int argc, char** argv) {
             for (int rep = 0; rep < bench_repeats; ++rep) {
                 eng.reset_state();
                 eng.reset_stats();
+                eng.prof_request_begin();
                 int next_id = 0;
                 auto t0 = std::chrono::steady_clock::now();
                 if (!eng.forward_tokens(cur_prompt.data(), pp_n, false, nullptr, &next_id, err)) {
@@ -1028,10 +1033,11 @@ int main(int argc, char** argv) {
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
     }
-    if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
-        std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
-                     (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
-    }
+                if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
+                    std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
+                                 (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+                }
+                eng.prof_request_end("bench");
                 std::fflush(stdout);
             }
         }
@@ -1063,6 +1069,7 @@ int main(int argc, char** argv) {
     int next_id = 0;
     bool need_logits = (temp > 0.0f) || !opts.dump_taps_dir.empty();
 
+    eng.prof_request_begin();
     auto t_pp0 = std::chrono::steady_clock::now();
     if (!image_path.empty()) {
         if (!eng.has_mmproj()) {
@@ -1193,5 +1200,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    eng.prof_request_end("cli");
     return 0;
 }
