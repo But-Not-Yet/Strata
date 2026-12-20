@@ -3410,7 +3410,40 @@ struct NcEngine::Impl {
                 cudaGetLastError();
                 continue;
             }
-            cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+            cudaError_t rre = cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+            if (rre != cudaSuccess) {
+                // Event record failed: wait for this copy and commit the swap synchronously; do not reuse
+                // the ring slot until the copy has definitely completed.
+                std::fprintf(stderr, "[nc adapt] promo ring event record failed: %s\n", cudaGetErrorString(rre));
+                cudaGetLastError();
+                cudaError_t se = cudaStreamSynchronize(g.copy_stream);
+                if (se != cudaSuccess) {
+                    std::fprintf(stderr, "[nc adapt] copy stream sync failed after ring event error: %s\n",
+                                 cudaGetErrorString(se));
+                    cudaGetLastError();
+                    const int old_e = m.slot_to_expert[(size_t)sw.victim_slot];
+                    if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                    m.slot_to_expert[(size_t)sw.victim_slot] = -1;
+                    continue;
+                }
+                const int old_e = m.slot_to_expert[(size_t)sw.victim_slot];
+                if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                m.slot_to_expert[(size_t)sw.victim_slot] = sw.cand;
+                m.expert_to_slot[(size_t)sw.cand] = sw.victim_slot;
+                m.slot_last_use[(size_t)sw.victim_slot] = ++m.lru_clock;
+                if ((size_t)sw.victim_slot < m.slot_is_static.size()) m.slot_is_static[(size_t)sw.victim_slot] = 0;
+                if (m.cache_stats_on) {
+                    if (old_e >= 0) m.cache_stats.evictions++;
+                    else m.cache_stats.empty_slot_fills++;
+                    m.cache_stats.promotions_completed++;
+                }
+                stats.lru_promotions++;
+                ++launched;
+                bool seen = false;
+                for (size_t ti : touched) if (ti == sw.layer) { seen = true; break; }
+                if (!seen) touched.push_back((size_t)sw.layer);
+                continue;
+            }
             g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
 
             const int old_e = m.slot_to_expert[(size_t)sw.victim_slot];
@@ -3461,9 +3494,11 @@ struct NcEngine::Impl {
             }
         }
 
-        std::fprintf(stderr, "[nc adapt] round=%llu rows=%llu swaps=%d\n",
-                     (unsigned long long)round_id, (unsigned long long)rows_round, launched);
-        std::fflush(stderr);
+        if (adapt.log_rounds) {
+            std::fprintf(stderr, "[nc adapt] round=%llu rows=%llu swaps=%d\n",
+                         (unsigned long long)round_id, (unsigned long long)rows_round, launched);
+            std::fflush(stderr);
+        }
         cudaSetDevice(prev_dev);
     }
 
