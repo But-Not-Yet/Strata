@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_kquant_kernels.cu - Roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
+#include "nc_prof.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
@@ -1546,6 +1547,7 @@ void nc_kquant_linear(cublasHandle_t handle,
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        nc_prof_mark(NC_PROF_LINEAR_DEQUANT, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
