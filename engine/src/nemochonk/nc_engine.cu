@@ -9,6 +9,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "nc_prof.hpp"
 #include "nc_eprof.hpp"
+#include "nc_adapt.hpp"
 #include "nc_slot_alloc.hpp"
 
 #include <algorithm>
@@ -197,12 +198,20 @@ struct MoeLayerWeights {
     uint64_t lru_clock = 0;
     uint64_t heat_rows = 0;
 
+    // Opt-in adaptive expert cache (NC_EXPERT_ADAPT=1): decayed per-expert routing usage kept independent of
+    // profile_hits (eprof save semantics remain lookup counts), plus per-slot pin / current-chunk protection.
+    std::vector<float> expert_usage;
+    std::vector<uint8_t> slot_pinned;
+    std::vector<uint32_t> slot_used_chunk;
+    bool adapt_active = false;
+
     // Async g.copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
     static constexpr int MAX_PROMO_BATCH = 6;
+    static constexpr int MAX_PROMO_PENDING = 256; // adaptive rounds may queue up to NC_ADAPT_SWAPS per layer
     bool promo_in_flight = false;
     int  promo_count = 0;
-    int  promo_cands[MAX_PROMO_BATCH] = {};
-    int  promo_slots[MAX_PROMO_BATCH] = {};
+    int  promo_cands[MAX_PROMO_PENDING] = {};
+    int  promo_slots[MAX_PROMO_PENDING] = {};
     cudaEvent_t promo_ev = nullptr;
 
     // Per-layer expert cache stats (default off; zero overhead path: single bool check).
@@ -342,6 +351,7 @@ struct GpuCtx {
     cudaStream_t copy_stream = nullptr;
     cublasHandle_t cublas = nullptr;
     std::vector<void*> allocs;
+    uint32_t router_sync_epoch = 0;  // adapt chunk epoch whose ev_router sync flushed prior work on this GPU
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
     __nv_bfloat16* d_fp8_deq = nullptr;
@@ -802,6 +812,10 @@ struct NcEngine::Impl {
     std::string eprof_path;
     std::vector<uint64_t> eprof_counts; // [num_moe_layers * num_experts]
     std::vector<uint64_t> eprof_mtp_counts; // [num_experts] optional MTP row from NCEPROF2
+    NcAdaptConfig adapt;                 // NC_EXPERT_ADAPT opt-in adaptive expert cache config
+    uint32_t adapt_chunk_epoch = 0;      // increments once per forward chunk (slot_used_chunk tagging)
+    uint64_t adapt_rows_since_round = 0;
+    uint64_t adapt_round = 0;
 
     static std::string resolve_eprof_path(const NcEngineOpts& opts) {
         if (opts.expert_profile == "off" || opts.expert_profile == "0" || opts.expert_profile == "none") return {};
@@ -1447,7 +1461,8 @@ struct NcEngine::Impl {
 
         // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled (unless elastic!)
         const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
-            ((m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0));
+            ((m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) ||
+             (promote_thresh <= 0 && !adapt.enabled));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
@@ -2006,7 +2021,7 @@ struct NcEngine::Impl {
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
         const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
-            ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
+            ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0 && !adapt.enabled));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
@@ -2491,12 +2506,14 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
+        const bool adapt_on = adapt.enabled;
 
         {
             NcProfHostTimer prof_router_wait(NC_PROF_ROUTER_WAIT);
             cudaEventSynchronize(g.ev_router);
             prof_router_wait.stop();
         }
+        if (adapt_on) g.router_sync_epoch = adapt_chunk_epoch;
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -2556,6 +2573,7 @@ struct NcEngine::Impl {
                 if (m.cache_stats_on) m.cache_stats.lookups++;
                 m.expert_hits[(size_t)e]++;
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                if (adapt_on && (size_t)e < m.expert_usage.size()) m.expert_usage[(size_t)e] += 1.0f;
                 int slot = m.expert_to_slot[(size_t)e];
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2563,6 +2581,8 @@ struct NcEngine::Impl {
                     stats.vram_expert_hits++;
                     if (m.cache_stats_on) m.note_vram_hit(slot, e);
                     m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+                    if (adapt_on && (size_t)slot < m.slot_used_chunk.size())
+                        m.slot_used_chunk[(size_t)slot] = adapt_chunk_epoch;
                     if (hp) {
                         hp->w1_ptrs[gcnt] = m.gpu_w1_p(slot, m.eb);
                         hp->s1_ptrs[gcnt] = m.gpu_w1_s(slot, m.eb);
@@ -2613,7 +2633,7 @@ struct NcEngine::Impl {
                     cg.token_idx[0] = 0;
                     cg.weight[0]    = wt;
                     plan.cpu_groups.push_back(cg);
-                    if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                    if (!adapt_on && promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
                         (int)m.expert_hits[(size_t)e] >= promote_thresh) {
                         plan.promote_candidates.push_back(e);
@@ -2670,6 +2690,8 @@ struct NcEngine::Impl {
                         stats.vram_expert_hits++;
                         if (m.cache_stats_on) m.note_vram_hit(slot, e);
                         m.slot_last_use[(size_t)slot] = ++m.lru_clock;
+                        if (adapt_on && (size_t)slot < m.slot_used_chunk.size())
+                            m.slot_used_chunk[(size_t)slot] = adapt_chunk_epoch;
                         gpu_buckets[(size_t)e].push_back({t, wt});
                     } else if (pslot >= 0) {
                         stats.peer_expert_hits++;
@@ -2686,7 +2708,17 @@ struct NcEngine::Impl {
                     }
                 }
             }
-            if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
+            if (adapt_on && !m.expert_usage.empty()) {
+                // Grouped prefill/verify: weight usage by the number of tokens routed to each expert, counting
+                // GPU, peer, and CPU buckets alike (every routed lookup contributes one token unit).
+                for (int e = 0; e < E; ++e) {
+                    size_t cnt = gpu_buckets[(size_t)e].size() + cpu_buckets[(size_t)e].size();
+                    if (peer.active()) cnt += peer_buckets[(size_t)e].size();
+                    if (cnt != 0 && (size_t)e < m.expert_usage.size())
+                        m.expert_usage[(size_t)e] += (float)cnt;
+                }
+            }
+            if (!adapt_on && promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
                 const int max_cands = (T >= 32) ? MoeLayerWeights::MAX_PROMO_BATCH : 1;
                 std::vector<std::pair<uint32_t, int>> hot;
                 hot.reserve(32);
@@ -3159,7 +3191,7 @@ struct NcEngine::Impl {
         nc_prof_mark(NC_PROF_MOE_UP, g.stream);
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
-        if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
+        if (!adapt.enabled && !plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
             const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
                                                    : std::min(plan.pre_chunk_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
@@ -3213,6 +3245,193 @@ struct NcEngine::Impl {
                 m.promo_in_flight = true;
             }
         }
+    }
+
+    // Opt-in adaptive expert cache round (NC_EXPERT_ADAPT=1), called once at the end of each forward chunk.
+    // Usage was accumulated by sync_and_dispatch_moe; this method waits for any previous pending copies, decays
+    // usage, selects gain-ranked candidate/victim swaps across all MoE layers (including MTP), and launches async
+    // H2D copies through the existing g.copy_stream / promo ring. Pinned slots and slots used by the current chunk
+    // are never evicted; a GPU with no MoE router sync this chunk is skipped.
+    void maybe_adapt_experts(uint64_t rows, NcStats& stats) {
+        if (!adapt.enabled) return;
+        adapt_rows_since_round += rows;
+        if (adapt_rows_since_round < (uint64_t)adapt.every) return;
+        const uint64_t rows_round = adapt_rows_since_round;
+        adapt_rows_since_round = 0;
+        const uint64_t round_id = ++adapt_round;
+
+        int prev_dev = 0;
+        if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+            cudaGetLastError();
+            prev_dev = gpus.empty() ? 0 : gpus[0].dev_id;
+        }
+
+        struct AdaptLayer {
+            MoeLayerWeights* m = nullptr;
+            int gpu_slot = -1;
+            bool busy = false;
+        };
+        std::vector<AdaptLayer> layers;
+        layers.reserve(blocks.size() + 1);
+        for (auto& bw : blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            AdaptLayer al;
+            al.m = &bw.moe;
+            al.gpu_slot = bw.gpu_slot;
+            layers.push_back(al);
+        }
+        if (mtp.loaded) {
+            AdaptLayer al;
+            al.m = &mtp.moe;
+            al.gpu_slot = mtp.gpu_slot;
+            layers.push_back(al);
+        }
+
+        // 1) Drain any copies still in flight per layer so mappings are consistent, then decay every layer's usage.
+        for (auto& al : layers) {
+            auto& m = *al.m;
+            if (m.promo_in_flight && m.promo_ev != nullptr && al.gpu_slot >= 0 &&
+                al.gpu_slot < (int)gpus.size()) {
+                cudaSetDevice(gpus[(size_t)al.gpu_slot].dev_id);
+                cudaError_t we = cudaEventSynchronize(m.promo_ev);
+                if (we == cudaSuccess) {
+                    commit_moe_promotions(m);
+                } else {
+                    std::fprintf(stderr, "[nc adapt] pending copy wait failed (layer %d): %s\n",
+                                 (int)(&al - layers.data()), cudaGetErrorString(we));
+                    cudaGetLastError();
+                }
+            }
+            al.busy = m.promo_in_flight;
+            if (!m.expert_usage.empty()) {
+                for (float& u : m.expert_usage) u *= adapt.decay;
+            }
+        }
+
+        // 2) Build per-layer swaps (pure planner in nc_adapt.hpp), then order globally by gain and cap.
+        std::vector<NcAdaptSwap> selected;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            AdaptLayer& al = layers[li];
+            MoeLayerWeights& m = *al.m;
+            if (al.busy || !m.adapt_active || m.vram_slots <= 0 || m.pinned_mxfp4_no_host) continue;
+            if (al.gpu_slot < 0 || al.gpu_slot >= (int)gpus.size()) continue;
+            if (gpus[(size_t)al.gpu_slot].router_sync_epoch != adapt_chunk_epoch) continue;
+            if (m.host_arena == nullptr || m.eb.total() == 0) continue;
+            const int E = (int)m.slices.size();
+            if (E <= 0 || (int)m.expert_usage.size() != E) continue;
+            if ((int)m.expert_to_slot.size() != E || (int)m.slot_to_expert.size() != m.vram_slots) continue;
+            std::vector<uint8_t> blocked((size_t)m.vram_slots, 0);
+            for (int s = 0; s < m.vram_slots; ++s) {
+                const bool pinned = (size_t)s < m.slot_pinned.size() && m.slot_pinned[(size_t)s];
+                const bool used = (size_t)s < m.slot_used_chunk.size() &&
+                                  m.slot_used_chunk[(size_t)s] == adapt_chunk_epoch;
+                blocked[(size_t)s] = (uint8_t)(pinned || used);
+            }
+            std::vector<uint8_t> promotable((size_t)E, 0);
+            for (int e = 0; e < E; ++e) {
+                const auto& sl = m.slices[(size_t)e];
+                if ((sl.fmt == ExpertFmt::MXFP4 || sl.fmt == ExpertFmt::KQUANT) &&
+                    sl.nbytes >= m.eb.total()) {
+                    promotable[(size_t)e] = 1;
+                }
+            }
+            const std::vector<int>* peer_map = m.peer_expert_to_slot.empty() ? nullptr : &m.peer_expert_to_slot;
+            nc_adapt_select_layer_swaps((int)li, al.gpu_slot, E, m.vram_slots, m.expert_to_slot,
+                                        m.slot_to_expert, peer_map, m.expert_usage, blocked, promotable,
+                                        &m.slot_last_use, adapt.min_usage, adapt.min_gain, selected);
+        }
+        nc_adapt_order_swaps(selected, adapt.swaps);
+
+        // 3) Launch the selected swaps asynchronously on each GPU's copy_stream through the pinned promo ring.
+        int launched = 0;
+        std::vector<size_t> touched;
+        for (const auto& sw : selected) {
+            if (sw.layer < 0 || sw.layer >= (int)layers.size()) continue;
+            AdaptLayer& al = layers[(size_t)sw.layer];
+            MoeLayerWeights& m = *al.m;
+            if (al.busy || al.gpu_slot < 0 || al.gpu_slot >= (int)gpus.size()) continue;
+            if (m.promo_in_flight || m.promo_ev == nullptr || m.promo_count >= MoeLayerWeights::MAX_PROMO_PENDING) continue;
+            if (sw.cand < 0 || sw.cand >= (int)m.expert_to_slot.size() || sw.cand >= (int)m.slices.size()) continue;
+            if (sw.victim_slot < 0 || sw.victim_slot >= m.vram_slots) continue;
+            if (m.expert_to_slot[(size_t)sw.cand] >= 0) continue;
+            if (sw.old_expert >= 0 && m.slot_to_expert[(size_t)sw.victim_slot] != sw.old_expert) continue;
+            if (sw.old_expert < 0 && m.slot_to_expert[(size_t)sw.victim_slot] >= 0) continue;
+            if (m.slot_pinned.size() > (size_t)sw.victim_slot && m.slot_pinned[(size_t)sw.victim_slot]) continue;
+            auto& g = gpus[(size_t)al.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            int ri = g.promo_ring_cur;
+            if (g.h_promo_ring[ri] == nullptr) continue;
+            if (cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) {
+                cudaError_t se = cudaEventSynchronize(g.promo_ring_ev[ri]);
+                if (se != cudaSuccess) {
+                    std::fprintf(stderr, "[nc adapt] promo ring wait failed: %s\n", cudaGetErrorString(se));
+                    cudaGetLastError();
+                    continue;
+                }
+            }
+            std::memcpy(g.h_promo_ring[ri], m.host_w1_p(sw.cand), m.eb.total());
+            cudaError_t ce = cudaMemcpyAsync(m.gpu_slot_base(sw.victim_slot, m.eb), g.h_promo_ring[ri],
+                                             m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
+            if (ce != cudaSuccess) {
+                std::fprintf(stderr, "[nc adapt] H2D swap copy failed: %s\n", cudaGetErrorString(ce));
+                cudaGetLastError();
+                continue;
+            }
+            cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+            g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+
+            const int old_e = m.slot_to_expert[(size_t)sw.victim_slot];
+            if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+            m.slot_to_expert[(size_t)sw.victim_slot] = -1;
+            const int pi = m.promo_count;
+            m.promo_cands[pi] = sw.cand;
+            m.promo_slots[pi] = sw.victim_slot;
+            m.promo_count = pi + 1;
+            if (m.cache_stats_on) {
+                if (old_e >= 0) m.cache_stats.evictions++;
+                else m.cache_stats.empty_slot_fills++;
+                m.cache_stats.promotions_launched++;
+            }
+            stats.lru_promotions++;
+            ++launched;
+            bool seen = false;
+            for (size_t ti : touched) if (ti == sw.layer) { seen = true; break; }
+            if (!seen) touched.push_back((size_t)sw.layer);
+        }
+        for (size_t li : touched) {
+            AdaptLayer& al = layers[li];
+            MoeLayerWeights& m = *al.m;
+            if (m.promo_count <= 0) continue;
+            auto& g = gpus[(size_t)al.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            cudaError_t re = cudaEventRecord(m.promo_ev, g.copy_stream);
+            if (re == cudaSuccess) {
+                m.promo_in_flight = true;
+            } else {
+                // Event record failed: wait for the copies and commit the mappings synchronously.
+                std::fprintf(stderr, "[nc adapt] promo event record failed: %s\n", cudaGetErrorString(re));
+                cudaGetLastError();
+                cudaStreamSynchronize(g.copy_stream);
+                for (int pi = 0; pi < m.promo_count; ++pi) {
+                    const int c = m.promo_cands[pi];
+                    const int sl = m.promo_slots[pi];
+                    m.expert_to_slot[(size_t)c] = sl;
+                    m.slot_to_expert[(size_t)sl] = c;
+                    m.slot_last_use[(size_t)sl] = ++m.lru_clock;
+                    if (m.cache_stats_on) {
+                        if (sl >= 0 && (size_t)sl < m.slot_is_static.size()) m.slot_is_static[(size_t)sl] = 0;
+                        m.cache_stats.promotions_completed++;
+                    }
+                }
+                m.promo_count = 0;
+                m.promo_in_flight = false;
+            }
+        }
+
+        std::fprintf(stderr, "[nc adapt] round=%llu rows=%llu swaps=%d\n",
+                     (unsigned long long)round_id, (unsigned long long)rows_round, launched);
+        std::fflush(stderr);
+        cudaSetDevice(prev_dev);
     }
 
     // Batched MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
@@ -3441,6 +3660,10 @@ void NcEngine::prof_request_begin() {
     if (nc_eprof_stats_each_enabled()) impl_->reset_moe_cache_stats();
 }
 
+// NCEPROF2 (29-row, uint64 per layer/expert) is a fixed frequency format shared with existing tools; it cannot
+// carry Qwen4 rank_learned_profile's separate resident/heat/prior fields without breaking readers. Keep the
+// existing profile_hits lookup counts and 7/8 merge semantics (including NC_EPROF_SAVE_EACH and the MTP row);
+// online adaptation uses the independent decayed expert_usage counters in MoeLayerWeights instead.
 void NcEngine::save_eprof_now(bool reset_hits) {
     if (!impl_) return;
     if (impl_->eprof_path.empty() || cfg_.num_moe_layers <= 0 || cfg_.num_experts <= 0) return;
@@ -3562,6 +3785,14 @@ NcHostLink nc_probe_host_link(int dev) {
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     opts_ = opts;
+    impl_->adapt = nc_adapt_config_from_env(opts.elastic);
+    impl_->adapt_chunk_epoch = 0;
+    impl_->adapt_rows_since_round = 0;
+    impl_->adapt_round = 0;
+    if (impl_->adapt.requested && opts.elastic) {
+        std::fprintf(stderr, "[nc adapt] disabled: --elastic is not supported by the adaptive expert cache; "
+                             "using the legacy promotion path\n");
+    }
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
@@ -4281,7 +4512,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 }
             }
         }
-        if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
+        if ((opts.promote_thresh > 0 || impl_->adapt.enabled) && impl_->max_eb_total > 0) {
             for (int ri = 0; ri < GpuCtx::PROMO_RING; ++ri) {
                 NC_CUDA_CHECK(cudaMallocHost(&g.h_promo_ring[ri], impl_->max_eb_total));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.promo_ring_ev[ri], cudaEventDisableTiming));
@@ -4491,6 +4722,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     int total_vram_exp = 0;
     int total_peer_exp = 0;
+    int pinned_slots_total = 0;
     int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
     std::vector<int> blk_moe_idx(impl_->blocks.size(), -1);
     {
@@ -4620,8 +4852,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_this_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                 : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_this_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
-            if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
+            if ((opts.promote_thresh > 0 || impl_->adapt.enabled) && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
+            }
+            if (impl_->adapt.enabled) {
+                const int E = cfg_.num_experts;
+                mp->expert_usage.assign((size_t)E, 0.0f);
+                mp->slot_used_chunk.assign((size_t)mp->vram_slots, 0);
+                mp->slot_pinned.assign((size_t)mp->vram_slots, 0);
+                mp->adapt_active = mp->vram_slots > 0 && !mp->pinned_mxfp4_no_host && mp->promo_ev != nullptr;
+                if (mp->adapt_active && hot_ptr != nullptr && impl_->adapt.pin_frac > 0.0f) {
+                    nc_adapt_compute_pinned_slots(hot_ptr, E, mp->slot_to_expert, mp->vram_slots,
+                                                  impl_->adapt.pin_frac, mp->slot_pinned);
+                    for (uint8_t pv : mp->slot_pinned) pinned_slots_total += (int)pv;
+                }
             }
             total_vram_exp += mp->vram_slots;
             total_peer_exp += mp->peer_vram_slots;
@@ -4634,6 +4878,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
+    if (impl_->adapt.enabled) {
+        std::fprintf(stderr,
+                     "[nc adapt] enabled: every=%d swaps=%d decay=%.2f min_gain=%.2f min_usage=%.2f "
+                     "pin_frac=%.2f pinned_slots=%d\n",
+                     impl_->adapt.every, impl_->adapt.swaps, (double)impl_->adapt.decay,
+                     (double)impl_->adapt.min_gain, (double)impl_->adapt.min_usage,
+                     (double)impl_->adapt.pin_frac, pinned_slots_total);
+        std::fflush(stderr);
+    }
 
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
@@ -5523,6 +5776,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     int done = 0;
     while (done < T) {
         nc_prof_chunk_begin();
+        if (impl_->adapt.enabled) {
+            impl_->adapt_chunk_epoch++;
+            if (impl_->adapt_chunk_epoch == 0) impl_->adapt_chunk_epoch = 1;
+        }
         int chunk = std::min(T - done, opts_.max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
@@ -5711,6 +5968,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                          mtp_batch, nullptr, opts_.shortcut_overlap, opts_.promote_thresh, stats_);
                 }
             }
+        }
+        if (impl_->adapt.enabled) {
+            impl_->maybe_adapt_experts((uint64_t)chunk, stats_);
         }
 
         // Always save last trunk hidden state of this chunk (for next chunk MTP boundary + next decode step)
