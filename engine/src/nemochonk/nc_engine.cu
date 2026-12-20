@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_mtp_adaptive.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -975,9 +976,7 @@ struct NcEngine::Impl {
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
-    double mtp_accept_ema = 0.70;
-    int mtp_eff_depth = 3;
-    int mtp_cooldown = 0;
+    NcMtpAdaptiveState mtp_adapt;
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -4333,9 +4332,7 @@ void NcEngine::reset_state() {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
-    impl_->mtp_accept_ema = 0.70;
-    impl_->mtp_eff_depth = opts_.mtp_depth;
-    impl_->mtp_cooldown = 0;
+    nc_mtp_adaptive_reset(impl_->mtp_adapt, opts_.mtp_depth);
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
@@ -4501,9 +4498,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
-    impl_->mtp_accept_ema = 0.70;
-    impl_->mtp_eff_depth = opts_.mtp_depth;
-    impl_->mtp_cooldown = 0;
+    nc_mtp_adaptive_reset(impl_->mtp_adapt, opts_.mtp_depth);
     return best->pos;
 }
 
@@ -4907,9 +4902,7 @@ bool NcEngine::restore_live_from(const NcLiveSessionSnap& snap, std::string& err
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
     }
-    impl_->mtp_accept_ema = 0.70;
-    impl_->mtp_eff_depth = opts_.mtp_depth;
-    impl_->mtp_cooldown = 0;
+    nc_mtp_adaptive_reset(impl_->mtp_adapt, opts_.mtp_depth);
     return true;
 }
 
@@ -5363,13 +5356,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
-        req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
-        if (req_depth == 0) {
-            if (++impl_->mtp_cooldown >= 16) {
-                impl_->mtp_cooldown = 0;
-                req_depth = 1;
-            }
-        }
+        req_depth = nc_mtp_adaptive_request(impl_->mtp_adapt, depth);
     }
     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
@@ -5520,17 +5507,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
         if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
-            const double step_acc = (double)accepted / (double)draft_ids.size();
-            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
-            if (impl_->mtp_accept_ema >= 0.65) {
-                impl_->mtp_eff_depth = depth;
-            } else if (impl_->mtp_accept_ema >= 0.45) {
-                impl_->mtp_eff_depth = std::min(depth, 2);
-            } else if (impl_->mtp_accept_ema >= 0.25) {
-                impl_->mtp_eff_depth = 1;
-            } else {
-                impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
-            }
+            nc_mtp_adaptive_observe(impl_->mtp_adapt, accepted, (int)draft_ids.size(), depth);
         }
     }
 
