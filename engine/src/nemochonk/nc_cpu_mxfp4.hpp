@@ -1,4 +1,4 @@
-// engine/src/nemochonk/nc_cpu_mxfp4.hpp - Runtime-dispatched AVX2+FMA / ARM64 NEON / scalar MXFP4 + K-quant + Strata S_K CPU expert engine.
+// engine/src/nemochonk/nc_cpu_mxfp4.hpp - Runtime-dispatched AVX-512 / AVX2+FMA / ARM64 NEON / scalar MXFP4 + K-quant + Strata S_K CPU expert engine.
 #pragma once
 
 #include "nc_gguf.hpp"
@@ -53,9 +53,10 @@ struct CpuExpertTask {
     int            token_idx = 0;
 };
 
-// Active CPU ISA name ("avx2-fma", "neon", or "scalar")
+// Active CPU ISA name ("avx512-fma", "avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+bool nc_cpu_has_avx512() noexcept;
 
 // Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
 // std::thread::hardware_concurrency() elsewhere. Always >= 1.
@@ -104,6 +105,7 @@ private:
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
+    bool use_avx512_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
@@ -177,6 +179,20 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
+void nc_clamped_relu2_avx2_impl(const float* src, float* dst, int n, float clamp_scale) noexcept;
+#endif
+
+// Internal AVX-512 hooks (compiled in nc_cpu_mxfp4_avx512.cpp, called only when nc_cpu_has_avx512())
+#if defined(NC_HAVE_AVX512_TU)
+float nc_mxfp4_dot_f32_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                   const float* x, int K) noexcept;
+// Panel of `nrows` consecutive rows (row r at packed_base + r*packed_stride, scale_base + r*scale_stride) for
+// `cnt` (1..8) tokens. out_ptrs[m][r] receives the raw dot product (before clamped_relu2).
+void nc_mxfp4_panel_avx512_impl(const uint8_t* packed_base, size_t packed_stride,
+                                const uint8_t* scale_base, size_t scale_stride,
+                                const float* const* x_ptrs, int cnt, int nrows, int K,
+                                float* const* out_ptrs) noexcept;
+void nc_clamped_relu2_avx512_impl(const float* src, float* dst, int n, float clamp_scale) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
