@@ -28,7 +28,7 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
-// A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
+// A grouped CPU expert job: ONE expert evaluated across `count` (1..32) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -37,9 +37,9 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
-    int count = 0;                       // 1..8 tokens hitting this expert
-    int token_idx[8] = {};
-    float weight[8]  = {};
+    int count = 0;                       // 1..32 tokens hitting this expert
+    int token_idx[32] = {};
+    float weight[32]  = {};
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -82,7 +82,7 @@ public:
 
     int num_threads() const { return num_threads_; }
 
-    // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
+    // Fast grouped execution (1..32 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
                     int latent_dim, int inter_dim, float clamp_scale);
@@ -187,7 +187,7 @@ void nc_clamped_relu2_avx2_impl(const float* src, float* dst, int n, float clamp
 float nc_mxfp4_dot_f32_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                    const float* x, int K) noexcept;
 // Panel of `nrows` consecutive rows (row r at packed_base + r*packed_stride, scale_base + r*scale_stride) for
-// `cnt` (1..8) tokens. out_ptrs[m][r] receives the raw dot product (before clamped_relu2).
+// `cnt` (1..32; counts above 8 are split into 8-token panels inside). out_ptrs[m][r] receives the raw dot product (before clamped_relu2).
 void nc_mxfp4_panel_avx512_impl(const uint8_t* packed_base, size_t packed_stride,
                                 const uint8_t* scale_base, size_t scale_stride,
                                 const float* const* x_ptrs, int cnt, int nrows, int K,
