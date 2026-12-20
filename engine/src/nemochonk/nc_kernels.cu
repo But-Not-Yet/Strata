@@ -75,6 +75,18 @@ static bool nc_env_truthy(const char* v) {
            std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
 }
 
+// Opt-in prefill DSA Top-K v2 (NC_DSA_TOPK_V2=1): default off, old 4-pass radix stays default.
+static bool nc_dsa_topk_v2_enabled() {
+    static int requested_cache = -1;
+    if (requested_cache < 0) {
+        requested_cache = nc_env_truthy(std::getenv("NC_DSA_TOPK_V2")) ? 1 : 0;
+        if (requested_cache) {
+            std::fprintf(stderr, "[nc] DSA prefill topk v2 (3-pass linear-bin histogram + shared candidate sort) enabled\n");
+        }
+    }
+    return requested_cache != 0;
+}
+
 bool nc_hip_wmma_grouped_enabled() {
 #if defined(STRATA_USE_HIP)
     static int requested_cache = -1;
@@ -3042,6 +3054,258 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     }
 }
 
+// Opt-in prefill DSA Top-K v2 (NC_DSA_TOPK_V2=1): one 256-thread block per token, 3 global scans
+// of the score row instead of 6 (min/max -> 2048-bin linear histogram -> emit/candidates).
+// Bin edges are linear in score value, so the bound bin is narrow for continuous float scores
+// (unlike the top 11 bits of the ordered float key, which expose only sign/exponent/2 mantissa bits).
+// Candidates in the bound bin are sorted in shared memory by exact ordered-float key (ties by
+// smaller index) when they fit; non-finite scores, degenerate ranges, or >1024 candidates fall
+// back to the original 4-pass radix inside the same block, preserving its semantics.
+static constexpr int DSA_TOPK_V2_BINS = 2048;
+static constexpr int DSA_TOPK_V2_CAND = 1024;
+
+__device__ __forceinline__ int dsa_topk_v2_bin(float v, float fmin, float scale) {
+    int b = __float2int_rd((v - fmin) * scale);
+    if (b < 0) b = 0;
+    if (b >= DSA_TOPK_V2_BINS) b = DSA_TOPK_V2_BINS - 1;
+    return b;
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_dsa_prefill_topk_v2(const float* __restrict__ scores, int score_stride,
+                      int32_t* __restrict__ topk_out,
+                      int pos_start, int topk) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int kv_len = pos_start + t + 1;
+    int32_t* dst = topk_out + (int64_t)t * topk;
+
+    if (kv_len <= topk) {
+        for (int i = tid; i < topk; i += blockDim.x) dst[i] = (i < kv_len) ? i : -1;
+        return;
+    }
+
+    const float* s_row = scores + (int64_t)t * score_stride;
+    // hist[2048] (8 KiB) is reused as uint64 sorted keys[1024] (8 KiB) after bin selection.
+    __shared__ union {
+        uint32_t hist[DSA_TOPK_V2_BINS];
+        uint64_t keys[DSA_TOPK_V2_CAND];
+    } u_sh;
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_wtot[8];
+    __shared__ uint32_t s_ctl[8]; // 0 prefix, 1 rem, 2 write_cnt, 3 bound_bin, 4 count_bound, 5 out_cnt, 6 cand_cnt, 7 fallback
+    __shared__ float s_fmin, s_fmax;
+    __shared__ uint32_t s_bad;
+
+    // ---- Pass 1: min/max (+ non-finite detection; old radix handles NaN/Inf) ----
+    float lmin = FLT_MAX, lmax = -FLT_MAX;
+    uint32_t lbad = 0;
+    for (int j = tid; j < kv_len; j += 256) {
+        const float v = s_row[j];
+        const uint32_t bits = __float_as_uint(v);
+        if ((bits & 0x7F800000u) == 0x7F800000u) lbad = 1;
+        if (v < lmin) lmin = v;
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float omin = __shfl_xor_sync(0xFFFFFFFFu, lmin, off);
+        const float omax = __shfl_xor_sync(0xFFFFFFFFu, lmax, off);
+        const uint32_t obad = __shfl_xor_sync(0xFFFFFFFFu, lbad, off);
+        if (omin < lmin) lmin = omin;
+        if (omax > lmax) lmax = omax;
+        lbad |= obad;
+    }
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_grp[wid] = __float_as_uint(lmin);
+        s_grp[8 + wid] = __float_as_uint(lmax);
+        s_grp[16 + wid] = lbad;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mn = FLT_MAX, mx = -FLT_MAX;
+        uint32_t bad = 0;
+        for (int w = 0; w < 8; ++w) {
+            const float wmn = __uint_as_float(s_grp[w]);
+            const float wmx = __uint_as_float(s_grp[8 + w]);
+            if (wmn < mn) mn = wmn;
+            if (wmx > mx) mx = wmx;
+            bad |= s_grp[16 + w];
+        }
+        s_fmin = mn;
+        s_fmax = mx;
+        s_bad = bad;
+    }
+    __syncthreads();
+
+    bool do_fb = false;
+    do {
+        if (s_bad) { do_fb = true; break; }
+        if (s_fmax == s_fmin) {
+            // All scores equal: deterministic first-topk indices, equivalent to any radix tie choice.
+            for (int i = tid; i < topk; i += 256) dst[i] = i;
+            return;
+        }
+        const float range = s_fmax - s_fmin;
+        const float scale = (range > 0.0f) ? (2048.0f / range) : 0.0f;
+        if (!(scale > 0.0f) || !isfinite(scale)) { do_fb = true; break; }
+        const float fmin = s_fmin;
+
+        // ---- Pass 2: 2048-bin linear histogram ----
+        for (int b = tid; b < DSA_TOPK_V2_BINS; b += 256) u_sh.hist[b] = 0;
+        __syncthreads();
+        for (int j = tid; j < kv_len; j += 256) {
+            const int bin = dsa_topk_v2_bin(s_row[j], fmin, scale);
+            atomicAdd(&u_sh.hist[bin], 1u);
+        }
+        __syncthreads();
+
+        // Parallel descending prefix over 8-bin groups (tid 0 = top bins).
+        uint32_t gsum = 0;
+        const int b_hi = DSA_TOPK_V2_BINS - 1 - tid * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) gsum += u_sh.hist[b_hi - k];
+        s_grp[tid] = gsum;
+        __syncthreads();
+        uint32_t x = gsum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t y = __shfl_up_sync(0xFFFFFFFFu, x, off);
+            if (lane >= off) x += y;
+        }
+        if (lane == 31) s_wtot[wid] = x;
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t tsum = (lane < 8) ? s_wtot[lane] : 0u;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const uint32_t y = __shfl_up_sync(0xFFFFFFFFu, tsum, off);
+                if (lane >= off) tsum += y;
+            }
+            if (lane < 8) s_wtot[lane] = tsum;
+        }
+        __syncthreads();
+        const uint32_t incl = x + ((wid > 0) ? s_wtot[wid - 1] : 0u);
+        const uint32_t excl = incl - gsum;
+        if (excl < (uint32_t)topk && incl >= (uint32_t)topk) {
+            uint32_t acc = excl;
+            for (int k = 0; k < 8; ++k) {
+                const int b = b_hi - k;
+                const uint32_t c = u_sh.hist[b];
+                if (acc + c >= (uint32_t)topk) {
+                    s_ctl[3] = (uint32_t)b;
+                    s_ctl[1] = (uint32_t)topk - acc;
+                    s_ctl[4] = c;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+        const uint32_t bound_bin = s_ctl[3];
+        const uint32_t rem = s_ctl[1];
+        const uint32_t count_bound = s_ctl[4];
+        if (tid == 0) { s_ctl[2] = 0; s_ctl[5] = 0; s_ctl[6] = 0; s_ctl[7] = 0; }
+        __syncthreads();
+        const bool all_bound = (rem == count_bound);
+
+        // ---- Pass 3: emit bins above the bound bin; stash bound-bin candidates in shared ----
+        for (int j = tid; j < kv_len; j += 256) {
+            const float v = s_row[j];
+            const int bin = dsa_topk_v2_bin(v, fmin, scale);
+            if (bin > (int)bound_bin || (all_bound && bin == (int)bound_bin)) {
+                const uint32_t pos = atomicAdd(&s_ctl[5], 1u);
+                if ((int)pos < topk) dst[pos] = j;
+            } else if (bin == (int)bound_bin) {
+                const uint32_t pos = atomicAdd(&s_ctl[6], 1u);
+                if (pos < (uint32_t)DSA_TOPK_V2_CAND) {
+                    u_sh.keys[pos] = ((uint64_t)float_to_ordered_u32(v) << 32) | (uint32_t)(~(uint32_t)j);
+                } else {
+                    s_ctl[7] = 1;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_ctl[7]) { do_fb = true; break; }
+
+        if (!all_bound) {
+            // Bitonic sort descending by (ordered float key, smaller index first).
+            const uint32_t n = s_ctl[6];
+            uint32_t p = 1;
+            while (p < n) p <<= 1;
+            for (uint32_t i = n + (uint32_t)tid; i < p; i += 256) u_sh.keys[i] = 0ULL;
+            __syncthreads();
+            for (uint32_t k = 2; k <= p; k <<= 1) {
+                for (uint32_t d = k >> 1; d > 0; d >>= 1) {
+                    for (uint32_t i = (uint32_t)tid; i < p; i += 256) {
+                        const uint32_t ixj = i ^ d;
+                        if (ixj > i) {
+                            const uint64_t a = u_sh.keys[i];
+                            const uint64_t b = u_sh.keys[ixj];
+                            const bool asc = ((i & k) == 0); // descending overall: larger first in low half
+                            const bool swap = asc ? (a < b) : (a > b);
+                            if (swap) { u_sh.keys[i] = b; u_sh.keys[ixj] = a; }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            const uint32_t base = s_ctl[5];
+            for (uint32_t i = (uint32_t)tid; i < rem; i += 256) {
+                const uint32_t j = ~(uint32_t)(u_sh.keys[i] & 0xFFFFFFFFULL);
+                dst[base + i] = (int32_t)j;
+            }
+        }
+        return;
+    } while (0);
+
+    if (!do_fb) return;
+
+    // ---- Fallback: original 4-pass 8-bit radix (6 scans), same first/equal-threshold rule ----
+    uint32_t* hist = u_sh.hist;
+    if (tid == 0) { s_ctl[0] = 0; s_ctl[1] = (uint32_t)topk; s_ctl[2] = 0; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const uint32_t pref = s_ctl[0];
+        const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (int j = tid; j < kv_len; j += 256) {
+            const uint32_t key = float_to_ordered_u32(s_row[j]);
+            if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t r = s_ctl[1];
+            uint32_t chosen = 0;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = hist[b];
+                if (c >= r) { chosen = (uint32_t)b; break; }
+                r -= c;
+            }
+            s_ctl[0] = pref | (chosen << shift);
+            s_ctl[1] = r;
+        }
+        __syncthreads();
+    }
+    const uint32_t thresh = s_ctl[0];
+    for (int j = tid; j < kv_len; j += 256) {
+        if (float_to_ordered_u32(s_row[j]) > thresh) {
+            const uint32_t pos = atomicAdd(&s_ctl[2], 1u);
+            if ((int)pos < topk) dst[pos] = j;
+        }
+    }
+    __syncthreads();
+    for (int j = tid; j < kv_len; j += 256) {
+        if (float_to_ordered_u32(s_row[j]) == thresh) {
+            const uint32_t pos = atomicAdd(&s_ctl[2], 1u);
+            if ((int)pos < topk) dst[pos] = j;
+        }
+    }
+}
+
 // Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
 // topk_scratch layout: [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [2052..] g_cand_idx
 __global__ void __launch_bounds__(256, 2)
@@ -3241,6 +3505,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 #endif
 
+    // NC_PROF split: DSA_indexer now covers the scores launch; DSA_topk covers selection.
+    nc_prof_mark(NC_PROF_DSA_INDEXER, stream);
     if (scores_only) return;
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
@@ -3253,10 +3519,14 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
         k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
         k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+    } else if (T > 1 && nc_dsa_topk_v2_enabled()) {
+        k_dsa_prefill_topk_v2<<<T, 256, 0, stream>>>(
+            score_scratch, max_kv, topk_out, pos_start, topk);
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
     }
+    nc_prof_mark(NC_PROF_DSA_TOPK, stream);
 }
 
 template <NcKvType KV>

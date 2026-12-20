@@ -41,6 +41,7 @@ enum NcProfPhase : int {
     NC_PROF_CPU_EXPERT_RUN,    // host CPU expert pool run (synchronous path), split out of CPU_WAIT
     NC_PROF_PEER_WAIT,         // host wait for peer GPU output (split out of CPU_WAIT)
     NC_PROF_ROUTER_WAIT,       // host wait for router event (split out of CPU_WAIT)
+    NC_PROF_DSA_TOPK,          // DSA prefill/decode top-k selection (split out of DSA_INDEXER)
     NC_PROF_COUNT,
 };
 
@@ -65,6 +66,7 @@ inline const char* nc_prof_phase_name(int p) {
         case NC_PROF_CPU_EXPERT_RUN: return "CPU_expert_run";
         case NC_PROF_PEER_WAIT: return "peer_wait";
         case NC_PROF_ROUTER_WAIT: return "router_sync_wait";
+        case NC_PROF_DSA_TOPK: return "DSA_topk";
         default: return "other";
     }
 }
