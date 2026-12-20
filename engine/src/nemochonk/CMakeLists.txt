@@ -204,9 +204,12 @@ if(_nc_standalone)
 endif()
 add_executable(nc_mtp_adaptive_test nc_mtp_adaptive_test.cpp)
 target_include_directories(nc_mtp_adaptive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(nc_eprof_test nc_eprof_test.cpp)
+target_include_directories(nc_eprof_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
   add_test(NAME nc_mtp_adaptive_test COMMAND nc_mtp_adaptive_test)
+  add_test(NAME nc_eprof_test COMMAND nc_eprof_test)
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

@@ -95,6 +95,7 @@ struct NcPlacementSummary {
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
     bool eprof_loaded = false;
+    bool eprof_mtp_loaded = false;
 };
 
 

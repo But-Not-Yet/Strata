@@ -8,6 +8,7 @@
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "nc_prof.hpp"
+#include "nc_eprof.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -209,6 +210,7 @@ struct MoeLayerWeights {
     std::vector<uint8_t> slot_is_static;      // [vram_slots] 1 = initial load-time occupant still resident
     std::vector<uint8_t> expert_in_init_set;  // [E] 1 = expert was placed at load time (GPU0 or peer)
     int moe_layer_index = -1;                 // block MoE layer index, -1 for MTP
+    bool hot_placed = false;                  // initial VRAM slots ordered by non-zero eprof hot counts
 
     void init_cache_stats(const std::vector<bool>& in_vram, const std::vector<bool>& in_peer, int E) {
         cache_stats = MoeCacheStats{};
@@ -796,6 +798,7 @@ struct NcEngine::Impl {
     int sk_expert_count = 0;
     std::string eprof_path;
     std::vector<uint64_t> eprof_counts; // [num_moe_layers * num_experts]
+    std::vector<uint64_t> eprof_mtp_counts; // [num_experts] optional MTP row from NCEPROF2
 
     static std::string resolve_eprof_path(const NcEngineOpts& opts) {
         if (opts.expert_profile == "off" || opts.expert_profile == "0" || opts.expert_profile == "none") return {};
@@ -807,38 +810,14 @@ struct NcEngine::Impl {
         return opts.model_dir + ".eprof";
     }
 
-    static bool read_eprof_file(const std::string& path, int n_layers, int n_exp, std::vector<uint64_t>& out) {
-        if (path.empty()) return false;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-        char magic[8] = {};
-        uint32_t nl = 0, ne = 0;
-        f.read(magic, 8);
-        f.read(reinterpret_cast<char*>(&nl), 4);
-        f.read(reinterpret_cast<char*>(&ne), 4);
-        if (!f || std::memcmp(magic, "NCEPROF1", 8) != 0 || (int)nl != n_layers || (int)ne != n_exp) return false;
-        out.resize((size_t)n_layers * n_exp);
-        f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)(out.size() * sizeof(uint64_t)));
-        return (bool)f;
+    static bool read_eprof_file(const std::string& path, int n_layers, int n_exp, std::vector<uint64_t>& out,
+                                std::vector<uint64_t>* mtp_out = nullptr) {
+        return nc_eprof_read(path, n_layers, n_exp, out, mtp_out);
     }
 
-    static void write_eprof_file(const std::string& path, int n_layers, int n_exp, const std::vector<uint64_t>& data) {
-        if (path.empty() || data.size() != (size_t)n_layers * n_exp) return;
-        std::string tmp = path + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f) return;
-            const char magic[8] = {'N', 'C', 'E', 'P', 'R', 'O', 'F', '1'};
-            uint32_t nl = (uint32_t)n_layers, ne = (uint32_t)n_exp;
-            f.write(magic, 8);
-            f.write(reinterpret_cast<const char*>(&nl), 4);
-            f.write(reinterpret_cast<const char*>(&ne), 4);
-            f.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)(data.size() * sizeof(uint64_t)));
-            if (!f) return;
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) std::filesystem::remove(tmp, ec);
+    static void write_eprof_file(const std::string& path, int n_layers, int n_exp, const std::vector<uint64_t>& data,
+                                 const uint64_t* mtp_row = nullptr) {
+        (void)nc_eprof_write(path, n_layers, n_exp, data, mtp_row);
     }
 
     using GdpLayerSnap = NcGdpLayerSnap;
@@ -1445,8 +1424,13 @@ struct NcEngine::Impl {
             if (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4) mxfp4_ids.push_back(e);
         }
         if (hot_counts) {
-            std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
-                             [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+            bool any_hot = false;
+            for (int e = 0; e < E; ++e) { if (hot_counts[e] > 0) { any_hot = true; break; } }
+            if (any_hot) {
+                std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
+                                 [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+                m.hot_placed = true;
+            }
         }
 
         m.vram_slots = std::min(slots, (int)mxfp4_ids.size());
@@ -2001,8 +1985,13 @@ struct NcEngine::Impl {
         std::vector<int> exp_order((size_t)E);
         std::iota(exp_order.begin(), exp_order.end(), 0);
         if (hot_counts) {
-            std::stable_sort(exp_order.begin(), exp_order.end(),
-                             [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+            bool any_hot = false;
+            for (int e = 0; e < E; ++e) { if (hot_counts[e] > 0) { any_hot = true; break; } }
+            if (any_hot) {
+                std::stable_sort(exp_order.begin(), exp_order.end(),
+                                 [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+                m.hot_placed = true;
+            }
         }
         m.vram_slots = std::min(slots, E);
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
@@ -3221,7 +3210,7 @@ struct NcEngine::Impl {
         if (mtp.loaded) mtp.moe.cache_stats = MoeCacheStats{};
     }
 
-    void print_expert_cache_stats(bool eprof_loaded, bool reset) {
+    void print_expert_cache_stats(bool eprof_loaded, bool reset, bool eprof_mtp_loaded = false) {
         if (!nc_eprof_stats_enabled()) return;
         auto has_activity = [](const MoeCacheStats& cs) {
             return cs.lookups || cs.promote_candidates || cs.promotions_launched ||
@@ -3243,15 +3232,16 @@ struct NcEngine::Impl {
             return;
         }
         std::fprintf(stderr,
-                     "[nc eprof] per-layer expert cache stats: %d MoE layer(s), eprof_loaded=%d "
+                     "[nc eprof] per-layer expert cache stats: %d MoE layer(s), eprof_loaded=%d, "
+                     "eprof_mtp_loaded=%d "
                      "(static_hit = GPU0 slot still holding initial load-time occupant; promoted_hit = GPU0 slot "
                      "overwritten by dynamic LRU promotion; peer_hit = peer GPU static slots; init_hit = hit on "
-                     "any expert placed at load time)\n",
-                     n_moe_rows, (int)eprof_loaded);
+                     "any expert placed at load time; hot = initial slots ordered by non-zero eprof hot counts)\n",
+                     n_moe_rows, (int)eprof_loaded, (int)eprof_mtp_loaded);
         std::fprintf(stderr,
-                     "  %-6s %10s %10s %10s %12s %9s %9s %10s %7s %16s %12s %11s\n",
+                     "  %-6s %10s %10s %10s %12s %9s %9s %10s %7s %16s %12s %11s %4s\n",
                      "layer", "lookups", "vram_hit", "static_hit", "promoted_hit", "peer_hit", "cpu_miss",
-                     "init_hit", "hit%", "cand/launch/done", "evict/fill", "gpu/peer_slots");
+                     "init_hit", "hit%", "cand/launch/done", "evict/fill", "gpu/peer_slots", "hot");
         uint64_t tl = 0, tv = 0, tvs = 0, tvp = 0, tp = 0, ti = 0, tc = 0;
         uint64_t tpc = 0, tpl = 0, tpd = 0, te = 0, tf = 0;
         auto print_row = [&](const char* label, const MoeLayerWeights& m) {
@@ -3259,7 +3249,7 @@ struct NcEngine::Impl {
             const double hit_pct = cs.lookups > 0
                 ? (100.0 * (double)(cs.vram_hits + cs.peer_hits) / (double)cs.lookups) : 0.0;
             std::fprintf(stderr,
-                         "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu %5d/%-5d\n",
+                         "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu %5d/%-5d %4d\n",
                          label, (unsigned long long)cs.lookups, (unsigned long long)cs.vram_hits,
                          (unsigned long long)cs.vram_static_hits, (unsigned long long)cs.vram_promoted_hits,
                          (unsigned long long)cs.peer_hits, (unsigned long long)cs.cpu_misses,
@@ -3267,7 +3257,7 @@ struct NcEngine::Impl {
                          (unsigned long long)cs.promote_candidates, (unsigned long long)cs.promotions_launched,
                          (unsigned long long)cs.promotions_completed,
                          (unsigned long long)cs.evictions, (unsigned long long)cs.empty_slot_fills,
-                         m.vram_slots, m.peer_vram_slots);
+                         m.vram_slots, m.peer_vram_slots, (int)m.hot_placed);
             tl += cs.lookups; tv += cs.vram_hits; tvs += cs.vram_static_hits; tvp += cs.vram_promoted_hits;
             tp += cs.peer_hits; ti += cs.init_set_hits; tc += cs.cpu_misses;
             tpc += cs.promote_candidates; tpl += cs.promotions_launched; tpd += cs.promotions_completed;
@@ -3284,12 +3274,12 @@ struct NcEngine::Impl {
         if (mtp.loaded) print_row("MTP", mtp.moe);
         const double thit = tl > 0 ? (100.0 * (double)(tv + tp) / (double)tl) : 0.0;
         std::fprintf(stderr,
-                     "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu\n",
+                     "  %-6s %10llu %10llu %10llu %12llu %9llu %9llu %10llu %6.1f%% %5llu/%-5llu/%-5llu %5llu/%-5llu %4s\n",
                      "TOTAL", (unsigned long long)tl, (unsigned long long)tv, (unsigned long long)tvs,
                      (unsigned long long)tvp, (unsigned long long)tp, (unsigned long long)tc,
                      (unsigned long long)ti, thit,
                      (unsigned long long)tpc, (unsigned long long)tpl, (unsigned long long)tpd,
-                     (unsigned long long)te, (unsigned long long)tf);
+                     (unsigned long long)te, (unsigned long long)tf, "-");
         std::fflush(stderr);
         if (reset) reset_moe_cache_stats();
     }
@@ -3302,10 +3292,11 @@ NcEngine::~NcEngine() { unload(); }
 void NcEngine::unload() {
     if (!impl_) return;
     nc_prof_print_summary(true);
-    impl_->print_expert_cache_stats(placement_.eprof_loaded, true);
+    impl_->print_expert_cache_stats(placement_.eprof_loaded, true, placement_.eprof_mtp_loaded);
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
-        Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+        std::vector<uint64_t> merged_mtp;
+        Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged, &merged_mtp);
         bool any_new = false;
         int moe_idx = 0;
         for (const auto& bw : impl_->blocks) {
@@ -3320,10 +3311,26 @@ void NcEngine::unload() {
             }
             moe_idx++;
         }
-        if (any_new) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+        bool write_mtp = !merged_mtp.empty();
+        if (impl_->mtp.loaded && impl_->mtp.moe.profile_hits.size() == (size_t)cfg_.num_experts) {
+            if (merged_mtp.size() != (size_t)cfg_.num_experts)
+                merged_mtp.assign((size_t)cfg_.num_experts, 0);
+            for (int e = 0; e < cfg_.num_experts; ++e) {
+                const uint64_t h = impl_->mtp.moe.profile_hits[(size_t)e];
+                if (h > 0) any_new = true;
+                uint64_t& dst = merged_mtp[(size_t)e];
+                dst = (dst * 7u) / 8u + h;
+            }
+            write_mtp = true;
+        }
+        if (any_new) {
+            Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged,
+                                   write_mtp ? merged_mtp.data() : nullptr);
+        }
     }
     impl_->eprof_path.clear();
     impl_->eprof_counts.clear();
+    impl_->eprof_mtp_counts.clear();
     for (auto& g : impl_->gpus) {
         if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
     }
@@ -3375,7 +3382,7 @@ void NcEngine::prof_request_end(const char* label) {
     if (!impl_) return;
     nc_prof_request_end(label);
     if (nc_eprof_stats_each_enabled())
-        impl_->print_expert_cache_stats(placement_.eprof_loaded, true);
+        impl_->print_expert_cache_stats(placement_.eprof_loaded, true, placement_.eprof_mtp_loaded);
 }
 
 NcHostLink nc_probe_host_link(int dev) {
@@ -4315,7 +4322,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     impl_->eprof_path = Impl::resolve_eprof_path(opts);
-    placement_.eprof_loaded = Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, impl_->eprof_counts);
+    placement_.eprof_loaded = Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts,
+                                                    impl_->eprof_counts, &impl_->eprof_mtp_counts);
+    placement_.eprof_mtp_loaded = impl_->mtp.loaded && placement_.eprof_loaded &&
+        impl_->eprof_mtp_counts.size() == (size_t)cfg_.num_experts;
 
     int total_vram_exp = 0;
     int total_peer_exp = 0;
@@ -4383,8 +4393,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
             mp->moe_layer_index = mi;
-            const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
-                ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
+            const uint64_t* hot_ptr = nullptr;
+            if (placement_.eprof_loaded) {
+                if (mi >= 0 && mi < cfg_.num_moe_layers &&
+                    impl_->eprof_counts.size() >= (size_t)(mi + 1) * (size_t)cfg_.num_experts) {
+                    hot_ptr = impl_->eprof_counts.data() + (size_t)mi * (size_t)cfg_.num_experts;
+                } else if (mi < 0 && placement_.eprof_mtp_loaded) {
+                    hot_ptr = impl_->eprof_mtp_counts.data();
+                }
+            }
             const bool use_gguf_exp = (mp->gguf_src != nullptr);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
@@ -4482,11 +4499,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
-        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",
+        std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | eprof_mtp=%d | kv=%s | chunk=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
-                     (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk);
+                     (int)placement_.eprof_loaded, (int)placement_.eprof_mtp_loaded,
+                     nc_kv_type_name(opts.kv_type), opts_.max_chunk);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
 #if defined(STRATA_USE_HIP)
@@ -5473,13 +5491,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         if (token_ids && impl_->mtp.loaded) {
             if ((done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
-                                    nullptr, opts_.shortcut_overlap, 0, stats_);
+                                    nullptr, opts_.shortcut_overlap, opts_.promote_thresh, stats_);
             }
             if (chunk > 1) {
                 int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
                 if (mtp_batch > 0) {
                     impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
-                                         mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
+                                         mtp_batch, nullptr, opts_.shortcut_overlap, opts_.promote_thresh, stats_);
                 }
             }
         }
@@ -5787,7 +5805,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             m.pos = saved_mtp_pos + accepted;
             if (m.pos < opts_.max_ctx && accepted > 0) {
                 impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
-                                    gl.d_mtp_x, false, 0, stats_);
+                                    gl.d_mtp_x, false, opts_.promote_thresh, stats_);
             }
         }
     }
