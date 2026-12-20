@@ -195,6 +195,42 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+// ---- NC_GDP_OPT opt-in GDP precompute path (default off) ----
+// One f32 scratch buffer holds, in this order (float offsets, 16-byte aligned):
+//   q_hat [T,H,128] (q_hat already includes rsqrt(128)), k_hat [T,H,n_hh,128] (or [T,n_hh,H,128] when
+//   hh_outer), decay_f [T,H], beta_f [T,H*n_hh] (same kh index order as the raw tensors).
+struct NcGdpOptOffsets {
+    size_t q, k, decay, beta, total;
+};
+inline size_t nc_gdp_opt_align4(size_t n) { return (n + 3u) & ~(size_t)3u; }
+inline NcGdpOptOffsets nc_gdp_opt_offsets(int T, int n_heads, int n_hh) {
+    const size_t nq = (size_t)T * (size_t)n_heads * 128u;
+    const size_t nk = (size_t)T * (size_t)n_heads * (size_t)n_hh * 128u;
+    const size_t nd = (size_t)T * (size_t)n_heads;
+    const size_t nb = (size_t)T * (size_t)n_heads * (size_t)n_hh;
+    NcGdpOptOffsets o;
+    o.q = 0;
+    o.k = nc_gdp_opt_align4(nq);
+    o.decay = nc_gdp_opt_align4(o.k + nk);
+    o.beta = nc_gdp_opt_align4(o.decay + nd);
+    o.total = nc_gdp_opt_align4(o.beta + nb);
+    return o;
+}
+inline size_t nc_gdp_opt_scratch_floats(int max_T, int n_heads, int n_hh) {
+    return nc_gdp_opt_offsets(max_T, n_heads, n_hh).total;
+}
+void nc_gdp_precompute(const __nv_bfloat16* q, const __nv_bfloat16* k,
+                       const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                       const float* A_log, const float* dt_bias, float* scratch,
+                       int T, int n_heads, int n_hh, float decay_lower_bound, cudaStream_t stream,
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
+// variant: 1 = 2 dv rows per warp (same 128-thread layout as k_gdp_recurrence_warp128x8),
+//          2 = 1 dv row per warp (256-thread blocks, 8 dv rows per block, 2x warps).
+void nc_gdp_recurrence_precomp(const float* scratch, const __nv_bfloat16* v,
+                               float* ssm_state, __nv_bfloat16* out,
+                               int T, int n_heads, int dv, int n_hh, int variant, cudaStream_t stream,
+                               float* ssm_hist = nullptr, bool hh_outer = false);
+
 // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
 void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
                      const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,

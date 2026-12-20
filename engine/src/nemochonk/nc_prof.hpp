@@ -42,6 +42,13 @@ enum NcProfPhase : int {
     NC_PROF_PEER_WAIT,         // host wait for peer GPU output (split out of CPU_WAIT)
     NC_PROF_ROUTER_WAIT,       // host wait for router event (split out of CPU_WAIT)
     NC_PROF_DSA_TOPK,          // DSA prefill/decode top-k selection (split out of DSA_INDEXER)
+    // GDP sub-phase breakdown (only emitted when NC_PROF_GDP_PARTS=1; in that mode the two coarse
+    // NC_PROF_GDP marks are replaced by these five so the sum of parts equals the old GDP span).
+    NC_PROF_GDP_SPLIT,
+    NC_PROF_GDP_CONV,
+    NC_PROF_GDP_PRECOMP,
+    NC_PROF_GDP_RECUR,
+    NC_PROF_GDP_ONORM,
     NC_PROF_COUNT,
 };
 
@@ -67,6 +74,11 @@ inline const char* nc_prof_phase_name(int p) {
         case NC_PROF_PEER_WAIT: return "peer_wait";
         case NC_PROF_ROUTER_WAIT: return "router_sync_wait";
         case NC_PROF_DSA_TOPK: return "DSA_topk";
+        case NC_PROF_GDP_SPLIT: return "GDP_split";
+        case NC_PROF_GDP_CONV: return "GDP_conv";
+        case NC_PROF_GDP_PRECOMP: return "GDP_precompute";
+        case NC_PROF_GDP_RECUR: return "GDP_recurrence";
+        case NC_PROF_GDP_ONORM: return "GDP_o_norm";
         default: return "other";
     }
 }
@@ -80,6 +92,14 @@ inline bool nc_prof_truthy(const char* v) {
 inline bool nc_prof_enabled() {
     static int cached = -1;
     if (cached < 0) cached = nc_prof_truthy(std::getenv("NC_PROF")) ? 1 : 0;
+    return cached == 1;
+}
+
+// NC_PROF_GDP_PARTS=1 (with NC_PROF=1): split the coarse GDP phase into split / conv / precompute /
+// recurrence / o_norm. Default off so the existing "GDP" summary line stays directly comparable.
+inline bool nc_prof_gdp_parts_enabled() {
+    static int cached = -1;
+    if (cached < 0) cached = (nc_prof_enabled() && nc_prof_truthy(std::getenv("NC_PROF_GDP_PARTS"))) ? 1 : 0;
     return cached == 1;
 }
 
