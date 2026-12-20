@@ -29,7 +29,7 @@ struct NcAdaptConfig {
     float decay = 0.7f;        // NC_ADAPT_DECAY: usage multiplier applied at the start of each round
     float min_gain = 1.5f;     // NC_ADAPT_MIN_GAIN: required candidate_usage - victim_usage
     float min_usage = 2.0f;    // NC_ADAPT_MIN_USAGE: minimum decayed usage for a non-resident candidate
-    float pin_frac = 0.25f;    // NC_ADAPT_PIN_FRAC: per-layer fraction of initial eprof-hot slots pinned
+    float pin_frac = 0.0f;     // NC_ADAPT_PIN_FRAC: per-layer fraction of initial eprof-hot slots pinned (0 = off; sim showed pin 0.25 no gain)
     static constexpr int kMaxSwapsPerRound = 256;
 };
 
@@ -88,7 +88,7 @@ inline NcAdaptConfig nc_adapt_config_from_env(bool elastic) {
     c.decay = (float)decay;  // outside [0,1] falls back like Qwen4's adapt_decay_checked
     c.min_gain = nc_adapt_env_float("NC_ADAPT_MIN_GAIN", 1.5f, 0.0, 1.0e6);
     c.min_usage = nc_adapt_env_float("NC_ADAPT_MIN_USAGE", 2.0f, 0.0, 1.0e9);
-    c.pin_frac = nc_adapt_env_float("NC_ADAPT_PIN_FRAC", 0.25f, 0.0, 1.0);
+    c.pin_frac = nc_adapt_env_float("NC_ADAPT_PIN_FRAC", 0.0f, 0.0, 1.0);
     return c;
 }
 

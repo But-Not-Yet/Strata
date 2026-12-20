@@ -3323,9 +3323,11 @@ struct NcEngine::Impl {
             std::vector<uint8_t> blocked((size_t)m.vram_slots, 0);
             for (int s = 0; s < m.vram_slots; ++s) {
                 const bool pinned = (size_t)s < m.slot_pinned.size() && m.slot_pinned[(size_t)s];
-                const bool used = (size_t)s < m.slot_used_chunk.size() &&
-                                  m.slot_used_chunk[(size_t)s] == adapt_chunk_epoch;
-                blocked[(size_t)s] = (uint8_t)(pinned || used);
+                // NOTE: do not block slots merely because they were routed in this chunk. At T=2048 every
+                // resident slot is touched in a chunk, which would starve the adaptive tier forever.
+                // We synchronize g.stream below before launching any overwrite, so every victim slot is
+                // safe to replace once the current chunk's kernels have completed.
+                blocked[(size_t)s] = (uint8_t)pinned;
             }
             std::vector<uint8_t> promotable((size_t)E, 0);
             for (int e = 0; e < E; ++e) {
@@ -3341,6 +3343,32 @@ struct NcEngine::Impl {
                                         &m.slot_last_use, adapt.min_usage, adapt.min_gain, selected);
         }
         nc_adapt_order_swaps(selected, adapt.swaps);
+
+        // 2b) The current chunk's kernels may still be reading a victim slot. Synchronize the compute
+        // stream of every GPU that will receive a swap before the copy_stream overwrites any slot.
+        // (One sync per involved GPU per adaptive round; this is what lets us use all non-pinned resident
+        // slots as victims instead of freezing whenever every slot was touched in the chunk.)
+        {
+            std::vector<int> gsync;
+            for (const auto& sw : selected) {
+                if (sw.gpu_slot >= 0 && sw.gpu_slot < (int)gpus.size()) {
+                    bool seen = false;
+                    for (int x : gsync) if (x == sw.gpu_slot) { seen = true; break; }
+                    if (!seen) gsync.push_back(sw.gpu_slot);
+                }
+            }
+            for (int gi : gsync) {
+                auto& g = gpus[(size_t)gi];
+                cudaSetDevice(g.dev_id);
+                cudaError_t se = cudaStreamSynchronize(g.stream);
+                if (se != cudaSuccess) {
+                    std::fprintf(stderr, "[nc adapt] compute stream sync failed before swap: %s\n", cudaGetErrorString(se));
+                    cudaGetLastError();
+                    selected.clear();
+                    break;
+                }
+            }
+        }
 
         // 3) Launch the selected swaps asynchronously on each GPU's copy_stream through the pinned promo ring.
         int launched = 0;

@@ -27,7 +27,7 @@ int main() {
         NcAdaptConfig c = nc_adapt_config_from_env(false);
         CHECK(!c.requested && !c.enabled, "default disabled");
         CHECK(c.every == 4 && c.swaps == 32, "default every/swaps");
-        CHECK(nearly(c.decay, 0.7f) && nearly(c.min_gain, 1.5f) && nearly(c.min_usage, 2.0f) && nearly(c.pin_frac, 0.25f),
+        CHECK(nearly(c.decay, 0.7f) && nearly(c.min_gain, 1.5f) && nearly(c.min_usage, 2.0f) && nearly(c.pin_frac, 0.0f),
               "default decay/gain/usage/pin");
 
         setenv("NC_EXPERT_ADAPT", "1", 1);
