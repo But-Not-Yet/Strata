@@ -24,7 +24,7 @@ namespace strata::nemochonk {
 struct NcAdaptConfig {
     bool requested = false;
     bool enabled = false;
-    int every = 4;             // NC_ADAPT_EVERY: rows/tokens accumulated between adaptive rounds
+    int every = 64;            // NC_ADAPT_EVERY: rows/tokens accumulated between adaptive rounds (prefill chunk 2048 -> every chunk; decode 64 tokens)
     int swaps = 192;           // NC_ADAPT_SWAPS: max swaps per adaptive round (global across layers)
     float decay = 0.7f;        // NC_ADAPT_DECAY: usage multiplier applied at the start of each round
     float min_gain = 1.5f;     // NC_ADAPT_MIN_GAIN: required candidate_usage - victim_usage
@@ -81,7 +81,7 @@ inline NcAdaptConfig nc_adapt_config_from_env(bool elastic) {
     NcAdaptConfig c;
     c.requested = nc_adapt_env_bool("NC_EXPERT_ADAPT");
     c.enabled = c.requested && !elastic;
-    c.every = nc_adapt_env_int("NC_ADAPT_EVERY", 4, 1, 1000000000);
+    c.every = nc_adapt_env_int("NC_ADAPT_EVERY", 64, 1, 1000000000);
     c.swaps = nc_adapt_env_int("NC_ADAPT_SWAPS", 192, 0, NcAdaptConfig::kMaxSwapsPerRound);
     double decay = 0.7;
     if (!nc_adapt_env_double_raw("NC_ADAPT_DECAY", decay) || decay < 0.0 || decay > 1.0) decay = 0.7;
