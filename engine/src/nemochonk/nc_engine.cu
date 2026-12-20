@@ -2675,8 +2675,9 @@ struct NcEngine::Impl {
                     if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
-                        for (size_t i = 0; i < cb.size(); i += 8) {
-                            int c = (int)std::min<size_t>(8, cb.size() - i);
+                        // CPU expert groups evaluate up to 32 tokens per weight pass (CpuExpertGroup holds 32).
+                        for (size_t i = 0; i < cb.size(); i += 32) {
+                            int c = (int)std::min<size_t>(32, cb.size() - i);
                             CpuExpertGroup cg;
                             cg.fmt       = m.slices[(size_t)e].fmt;
                             cg.w1_qtype  = m.w1_qtype;

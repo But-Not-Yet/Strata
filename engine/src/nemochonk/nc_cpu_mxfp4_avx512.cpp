@@ -5,7 +5,8 @@
 // MXFP4 blocks are 16 nibble bytes (32 E2M1 weights) + one UE8M0 scale byte. For each 32-weight block the activation
 // vector is de-interleaved once into even/odd 16-float halves, then vpermps turns the 16 low nibbles and the 16 high
 // nibbles into two 16-float weight vectors (16 weights per zmm) that FMA the even/odd activation halves. A panel of
-// rows reuses the de-interleaved activations across the whole tile and across all grouped tokens (1..8).
+// rows reuses the de-interleaved activations across the whole tile and across all grouped tokens (1..32; counts
+// above 8 are split into 8-token panels).
 #include "nc_cpu_mxfp4.hpp"
 
 #include <cmath>
@@ -179,7 +180,7 @@ void nc_mxfp4_panel_avx512_impl(const uint8_t* packed_base, size_t packed_stride
                                 const float* const* x_ptrs, int cnt, int nrows, int K,
                                 float* const* out_ptrs) noexcept {
     if (nrows <= 0 || cnt <= 0) return;
-    if (cnt > 8) {
+    if (cnt > 8) {  // panel_rows_mx instantiates M=1..8; recurse in 8-token batches for 9..32
         for (int m0 = 0; m0 < cnt; m0 += 8) {
             const int mc = (cnt - m0 < 8) ? (cnt - m0) : 8;
             float* outs[8];

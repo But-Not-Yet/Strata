@@ -874,8 +874,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
 #if defined(NC_HAVE_AVX512_TU)
                 if (use_avx512_) {
                     const int nrows = r1 - r0;
-                    const float* x_ptrs[8];
-                    float* out_ptrs[8];
+                    const float* x_ptrs[32];
+                    float* out_ptrs[32];
                     for (int m = 0; m < cnt; ++m) {
                         x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
                         out_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
@@ -907,15 +907,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                                                    grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H);
                     }
                 } else {
-                    const float* x_ptrs[8];
+                    const float* x_ptrs[32];
                     for (int m = 0; m < cnt; ++m) x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
-                    float om[8];
+                    float om[32];
                     for (int r = r0; r < r1; ++r) {
-                        mxfp4_row_multi_tok(
-                            use_avx2_,
-                            grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
-                            grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
-                            x_ptrs, cnt, H, om);
+                        const uint8_t* row_p = grp.w1_packed + static_cast<size_t>(r) * w1_pstride;
+                        const uint8_t* row_s = grp.w1_scale  + static_cast<size_t>(r) * w1_sstride;
+                        // The AVX2/scalar multi-token kernels hold at most 8 accumulators: batch 9..32 in 8-token calls.
+                        for (int m0 = 0; m0 < cnt; m0 += 8) {
+                            const int mc = std::min(8, cnt - m0);
+                            mxfp4_row_multi_tok(use_avx2_, row_p, row_s, x_ptrs + m0, mc, H, om + m0);
+                        }
                         for (int m = 0; m < cnt; ++m) {
                             inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                         }
@@ -924,19 +926,23 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w1_qtype, H);
                 const size_t kq_per_H = static_cast<size_t>(H >> 5);
-                const NcCpuActQ8_1* act_ptrs[8];
+                const NcCpuActQ8_1* act_ptrs[32];
                 for (int m = 0; m < cnt; ++m) {
                     act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
                 }
-                float om[8];
+                float om[32];
                 for (int r = r0; r < r1; ++r) {
-                    nc_kquant_row_multi_tok_cpu(grp.w1_qtype, grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                    const uint8_t* row_p = grp.w1_packed + static_cast<size_t>(r) * rb;
+                    for (int m0 = 0; m0 < cnt; m0 += 8) {
+                        const int mc = std::min(8, cnt - m0);
+                        nc_kquant_row_multi_tok_cpu(grp.w1_qtype, row_p, act_ptrs + m0, mc, H, om + m0);
+                    }
                     for (int m = 0; m < cnt; ++m) {
                         inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                     }
                 }
             } else {
-                // Strata native S4_K / S3_K / S2_K with fwht64 + Q8_1_G64 (uses multi-token gemm_sk_q8_1 for cnt>1!)
+                // Strata native S4_K / S3_K / S2_K with fwht64 + Q8_1_G64 (multi-token gemm_sk_q8_1 tiles m in 16-token chunks, so cnt<=32 works)
                 auto code = fmt_to_sk(grp.fmt);
                 const size_t row_bytes = static_cast<size_t>(H / strata::quant::sk::QK_S) * strata::quant::sk::superblock_bytes(code);
                 const int nrows = r1 - r0;
@@ -1021,8 +1027,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
 #if defined(NC_HAVE_AVX512_TU)
                 if (use_avx512_) {
                     const int nrows = r1 - r0;
-                    const float* x_ptrs[8];
-                    float* out_ptrs[8];
+                    const float* x_ptrs[32];
+                    float* out_ptrs[32];
                     const size_t need = static_cast<size_t>(cnt) * static_cast<size_t>(nrows);
                     if (panel_buf.size() < need) panel_buf.resize(need);
                     for (int m = 0; m < cnt; ++m) {
@@ -1064,15 +1070,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, x, I) * wt;
                     }
                 } else {
-                    const float* x_ptrs[8];
+                    const float* x_ptrs[32];
                     for (int m = 0; m < cnt; ++m) x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
-                    float om[8];
+                    float om[32];
                     for (int r = r0; r < r1; ++r) {
-                        mxfp4_row_multi_tok(
-                            use_avx2_,
-                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
-                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
-                            x_ptrs, cnt, I, om);
+                        const uint8_t* row_p = grp.w2_packed + static_cast<size_t>(r) * w2_pstride;
+                        const uint8_t* row_s = grp.w2_scale  + static_cast<size_t>(r) * w2_sstride;
+                        // The AVX2/scalar multi-token kernels hold at most 8 accumulators: batch 9..32 in 8-token calls.
+                        for (int m0 = 0; m0 < cnt; m0 += 8) {
+                            const int mc = std::min(8, cnt - m0);
+                            mxfp4_row_multi_tok(use_avx2_, row_p, row_s, x_ptrs + m0, mc, I, om + m0);
+                        }
                         for (int m = 0; m < cnt; ++m) {
                             my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
                         }
@@ -1081,13 +1089,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             } else if (grp.fmt == ExpertFmt::KQUANT) {
                 const size_t rb = nc_qtype_row_bytes(grp.w2_qtype, I);
                 const size_t kq_per_I = static_cast<size_t>(I >> 5);
-                const NcCpuActQ8_1* act_ptrs[8];
+                const NcCpuActQ8_1* act_ptrs[32];
                 for (int m = 0; m < cnt; ++m) {
                     act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
                 }
-                float om[8];
+                float om[32];
                 for (int r = r0; r < r1; ++r) {
-                    nc_kquant_row_multi_tok_cpu(grp.w2_qtype, grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
+                    const uint8_t* row_p = grp.w2_packed + static_cast<size_t>(r) * rb;
+                    for (int m0 = 0; m0 < cnt; m0 += 8) {
+                        const int mc = std::min(8, cnt - m0);
+                        nc_kquant_row_multi_tok_cpu(grp.w2_qtype, row_p, act_ptrs + m0, mc, I, om + m0);
+                    }
                     for (int m = 0; m < cnt; ++m) {
                         my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
                     }
