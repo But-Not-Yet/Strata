@@ -3,15 +3,18 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/session_kv_source.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -41,6 +44,105 @@ struct ConversationImageKey {
     int64_t start = 0;
     uint64_t hash = 0;
     bool operator==(const ConversationImageKey&) const = default;
+};
+
+// --- spill-to-session-file (the disk tier of the parked-conversation budget) ---
+// A spilled entry lives in a session file (format v1, conversation_file.hpp); the cache keeps only a RAM manifest
+// record: the key hashes of the entry's live state and of each checkpoint, their token counts, the geometry and the
+// path.  A key hash covers exactly one (ids, filtered images) prefix, value-hashed so an int32 stored id and an int64
+// prompt token hash the same; a spilled match is therefore as strong as the RAM prefix match up to hash collisions
+// (64-bit, non-adversarial — the same trust the session file's own checksums get).  The engine validates every read
+// image (geometry, layer range, sizes) before it is used, so a collision or a stale file is a discard, never wrong
+// output.
+inline uint64_t conversation_spill_hash64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+inline uint64_t conversation_spill_seed() { return 0x243f6a8885a308d3ull; }
+inline uint64_t conversation_spill_fold(uint64_t h, uint64_t v) {
+    return (h * 0x100000001b3ull) ^ conversation_spill_hash64(v);
+}
+// The prefix digest of a token list: dig[i] covers the first i tokens (value-hashed, width-independent).
+template<class It>
+inline void conversation_spill_prefix_digests(It first, It last, std::vector<uint64_t>& dig) {
+    dig.clear();
+    dig.push_back(conversation_spill_seed());
+    for (It it = first; it != last; ++it) dig.push_back(conversation_spill_fold(dig.back(), (uint64_t)(int64_t) *it));
+}
+// The key of the first `n` tokens (digest form) with the images that open inside the prefix; both the spill side and
+// the prompt side build it the same way.  Mirrors conversation_prefix's image rule: images that open inside the
+// prefix must match exactly; images that open later do not invalidate.
+template<class Img>
+inline uint64_t conversation_spill_key_at(const std::vector<uint64_t>& dig, int64_t n, const Img* imgs, size_t n_imgs) {
+    uint64_t k = dig[(size_t) n];
+    k = conversation_spill_fold(k, (uint64_t) n);
+    size_t used = 0;
+    for (size_t j = 0; j < n_imgs; ++j)
+        if (imgs[j].start < n) {
+            k = conversation_spill_fold(k, (uint64_t) imgs[j].start);
+            k = conversation_spill_fold(k, imgs[j].hash);
+            ++used;
+        }
+    return conversation_spill_fold(k, 0x6d61726bull + (uint64_t) used);   // "mark" + the filtered-image count
+}
+template<class Img>
+inline uint64_t conversation_spill_key(const std::vector<int32_t>& ids, const std::vector<Img>& imgs) {
+    std::vector<uint64_t> dig;
+    conversation_spill_prefix_digests(ids.begin(), ids.end(), dig);
+    return conversation_spill_key_at(dig, (int64_t) ids.size(), imgs.data(), imgs.size());
+}
+
+// --- manifest persistence helpers (the restart-survival patch; shared by both tiers) ------------------
+// A tiny sidecar blob: magic, version, an auxiliary word, a record count, the records, and an FNV-1a
+// checksum over everything before it.  Hand-rolled little-endian; deliberately versioned and checked so a
+// malformed or foreign file is refused before anything is adopted.
+inline std::string conversation_manifest_leaf(const std::string& path) {
+    const size_t cut = path.find_last_of("/\\");
+    return cut == std::string::npos ? path : path.substr(cut + 1);
+}
+inline uint64_t conversation_manifest_checksum(const uint8_t* p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+struct ConversationManifestWriter {
+    std::vector<uint8_t> bytes;
+    void u8(uint8_t v) { bytes.push_back(v); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) bytes.push_back(uint8_t(v >> (8 * i))); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; ++i) bytes.push_back(uint8_t(v >> (8 * i))); }
+    void i64(int64_t v) { u64((uint64_t) v); }
+    void blob(const void* p, size_t n) {
+        const uint8_t* c = static_cast<const uint8_t*>(p);
+        bytes.insert(bytes.end(), c, c + n);
+    }
+};
+struct ConversationManifestReader {
+    const uint8_t* p = nullptr;
+    size_t n = 0, off = 0;
+    bool ok = true;
+    bool has(size_t k) const { return ok && off + k <= n; }
+    uint8_t u8() { if (!has(1)) { ok = false; return 0; } return p[off++]; }
+    uint32_t u32() {
+        if (!has(4)) { ok = false; return 0; }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) v |= uint32_t(p[off++]) << (8 * i);
+        return v;
+    }
+    uint64_t u64() {
+        if (!has(8)) { ok = false; return 0; }
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(p[off++]) << (8 * i);
+        return v;
+    }
+    int64_t i64() { return (int64_t) u64(); }
+    const uint8_t* take(size_t k) {
+        if (!has(k)) { ok = false; return nullptr; }
+        const uint8_t* q = p + off;
+        off += k;
+        return q;
+    }
 };
 
 struct ConversationCheckpoint {
@@ -323,16 +425,29 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
-class ConversationCache {
-public:
-    struct Match {
-        size_t index = 0;
-        int64_t tokens = 0;
-        bool live = false;
-        uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
-    };
+inline uint64_t conversation_loop_key(const SavedConversation& image) {
+#ifdef STRATA_WITH_LOOP
+    return image.loop_key;
+#else
+    (void) image;
+    return 0;
+#endif
+}
 
-    ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
+struct ConversationMatch {
+    size_t index = 0;
+    int64_t tokens = 0;
+    bool live = false;
+    uint64_t serial = 0;
+    uint64_t id = 0;       // disk manifest identity; stable when other records leave
+    bool spilled = false;
+};
+
+class ConversationRamCache {
+public:
+    using Match = ConversationMatch;
+
+    ConversationRamCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
@@ -809,6 +924,748 @@ private:
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
+};
+
+// Disk-authoritative conversation cache (park-on-displacement): a parked conversation lives only in a session
+// file (format v1); the cache keeps a RAM manifest of key hashes and nothing else.  A conversation is parked
+// exactly when it is displaced (the engine parks the outgoing live state BEFORE the incoming one is read - two
+// live K/V states must never be held at once), restored when it comes back, and untouched (zero cache IO) while
+// it stays active.  A park write that fails is fail-open: the state is dropped, the same loss the pre-disk cache
+// had, and no request ever waits on the disk.  A restore read is triaged: the RAM admission's refusal keeps the
+// file and its record (refused is not corrupt); corruption or a foreign identity deletes both; a read that
+// succeeds is re-verified token-exactly against the prompt before it becomes the active state (a 64-bit key-hash
+// collision would otherwise silently poison the K/V).
+class ConversationDiskCache {
+public:
+    using Match = ConversationMatch;
+
+    // The engine's wiring of the disk (generate.cpp fills it).  `write` serializes one entry (session file
+    // format v1) and owns its temporary file; `read` refuses a foreign identity or a corrupt file (fail-closed)
+    // and reports whether a false return was the RAM admission's refusal (the file is intact: B-F2); `remove`
+    // deletes the file behind a manifest record.
+    struct SpillHooks {
+        std::string dir;
+        std::function<bool(const SavedConversation&, const std::string& path, std::string& error)> write;
+        // Streaming write: the meta carries everything but the K/V; `sources` supplies the layers in order and
+        // the file is written through the same aligned block.  No full host K/V copy exists.
+        std::function<bool(const SavedConversation&, const std::vector<SessionKvSource>&, const std::string& path,
+                           size_t& written, std::string& error)> write_streamed;
+        std::function<bool(const std::string& path, SavedConversation& out, std::string& error, bool& admission_refused)> read;
+        std::function<bool(const std::string& path)> remove;
+        // Reconcile the spill directory against the manifest: remove every spill file not named in `keep`,
+        // return how many were removed, and report the total bytes of the files that remain.  Run at park
+        // time (the only regular writer), so a file a restore or a supersede ever leaked cannot accumulate.
+        std::function<size_t(const std::vector<std::string>& keep, size_t& dir_bytes)> reap;
+    };
+
+    // The manifest record of one parked entry: the key hashes (live state first, then the checkpoints), the live
+    // state's token count, the geometry it was captured with, and the file.
+    struct Spilled {
+        uint64_t id = 0;                                   // unique, never reused; restore addresses records by it
+        uint64_t refs = 0;                    // live sessions holding this snapshot: never evicted while > 0
+                                              // (RAM-only: like the segment tier's, pins do not survive a restart,
+                                              //  so the v1 manifest format carries no refs field)
+        std::vector<std::pair<uint64_t, int64_t>> marks;   // (key hash, token count)
+        int64_t tokens = 0;                                // the live state's tokens at park time
+        std::array<int64_t, 18> geometry{};
+        bool cvec = true;
+        uint64_t loop_key = 0;
+        size_t bytes = 0;                                  // the file's payload, for the accounting
+        std::string path;
+    };
+
+    // `reuse_budget`: the optional cap on the transient K/V retained between a restore and the next park (the
+    // --conversation-cache-mib flag's one remaining use); 0 retains nothing.
+    // `spill_dir_budget`: the spill directory's byte cap (R4-capacity, mirroring the segment tier's criterion-11
+    // eviction); 0 = unbounded (tests and the pre-budget default).  Eviction runs at park time and, when the free
+    // space is short, before a park's admission — evict-then-admit, never skip-park.
+    // `min_tokens`: the --conversation-cache-min-tokens floor; 0 parks every conversation, whatever its size.
+    explicit ConversationDiskCache(bool enabled, size_t reuse_budget = 0, size_t spill_dir_budget = 0,
+                               int64_t min_tokens = 0)
+        : enabled_(enabled), reuse_budget_(reuse_budget), spill_dir_budget_(spill_dir_budget),
+          min_tokens_(min_tokens) {}
+    bool enabled() const { return enabled_; }
+    size_t bytes() const { return reuse_.bytes(); }
+    /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth parking.  A parked
+    /// conversation costs a file in the spill directory whatever its length, so a client that interleaves short
+    /// side requests with one long conversation spends the cache on the side requests and evicts the long one
+    /// (oldest park first) - exactly the reuse it wanted.  0 parks every conversation, whatever its size.
+    bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
+    // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored;
+    // the parked states live on disk, their host RAM is gone, the cells are not)
+    int64_t longest_tokens() const {
+        int64_t n = 0;
+        for (const auto& s : spilled_) n = std::max<int64_t>(n, s.tokens);
+        return n;
+    }
+    void set_spill_hooks(SpillHooks hooks) {
+        hooks_ = std::move(hooks);
+        spill_ready_ = !hooks_.dir.empty() && ((bool) hooks_.write || (bool) hooks_.write_streamed) && (bool) hooks_.read;
+    }
+    bool spill_ready() const { return spill_ready_; }
+
+    // --- counters (the acceptance criteria read these) ---
+    size_t parks() const { return parks_; }
+    size_t failed_parks() const { return failed_parks_; }
+    size_t spilled_entries() const { return spilled_.size(); }
+    void set_spill_clock(std::function<double()> now) { spill_clock_ = std::move(now); }
+    size_t spilled_bytes() const { return spilled_bytes_; }
+    size_t spilled_restores() const { return spilled_restores_; }
+    size_t refused_restores() const { return refused_restores_; }
+    size_t superseded() const { return superseded_; }
+    double park_ms() const { return park_ms_; }
+    // the spill directory's total bytes as of the last park's reconciliation (acceptance 9's observable), and
+    // the largest manifest-recorded snapshot
+    size_t dir_bytes() const { return dir_bytes_; }
+    size_t max_snapshot_bytes() const {
+        size_t n = 0;
+        for (const auto& s : spilled_) n = std::max(n, s.bytes);
+        return n;
+    }
+    // --- the spill tier's directory-byte budget (R4-capacity: mirror the segment tier's criterion 11) ---
+    // Candidate = records with refs==0; order = manifest order (spilled_ is oldest-park first, and adoption
+    // preserves the manifest's order, so this is oldest-first); evict until the record-byte accounting
+    // (spilled_bytes_, the same currency the segment tier's dir_bytes_ keeps) is within the budget.
+    // `incoming` is a park's own bytes: evict_for_admission makes room for the file ABOUT to be written,
+    // so a park under a tight directory evicts first and then admits — never skips the park.
+    size_t evictions() const { return evictions_; }
+    size_t ref(uint64_t id) {   // an active session pins its record; RAM-only like the segment tier's pins
+        for (auto& s : spilled_)
+            if (s.id == id) { ++s.refs; return (size_t) s.refs; }
+        return 0;
+    }
+    void unref(uint64_t id) {
+        for (auto& s : spilled_)
+            if (s.id == id && s.refs > 0) { --s.refs; return; }
+    }
+    size_t evict_for_admission(size_t incoming) {
+        if (spill_dir_budget_ == 0) return 0;
+        size_t evicted = 0;
+        while (spilled_bytes_ + incoming > spill_dir_budget_) {
+            size_t victim = spilled_.size();
+            for (size_t i = 0; i < spilled_.size(); ++i)
+                if (spilled_[i].refs == 0) { victim = i; break; }   // oldest first (deque order)
+            if (victim == spilled_.size()) break;   // everything left is pinned: the budget yields
+            drop_spilled(victim);
+            ++evicted;
+            ++evictions_;
+        }
+        return evicted;
+    }
+    size_t evict_to_budget() { return evict_for_admission(0); }
+    // #879 (upstream, adapted to the disk tier): every parked record goes - after non-finite logits any of
+    // them may carry the poison - and the retained K/V with them.  Each record's file is deleted with it; the
+    // next park's reap reconciles the directory whatever the deletion misses.  Returns how many were parked.
+    size_t clear() {
+        const size_t n = spilled_.size();
+        while (!spilled_.empty()) drop_spilled(0);
+        reuse_ = {};
+        return n;
+    }
+    const std::string& last_error() const { return last_error_; }
+
+    // The manifest match: the longest recorded prefix that the prompt's digests reproduce.  Pure arithmetic over
+    // the manifest - no file is read, nothing is written (an active conversation touches nothing here).
+    template<class Token>
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_key = 0) const {
+        Match best;
+        if (!spill_ready_ || spilled_.empty()) return best;   // no manifest, no digest work (the active turn's cost)
+        std::vector<uint64_t> dig;
+        conversation_spill_prefix_digests(prompt.begin(), prompt.end(), dig);
+        for (size_t i = spilled_.size(); i-- > 0;) {
+            const auto& s = spilled_[i];
+            if (s.cvec != cvec || s.loop_key != loop_key) continue;
+            for (const auto& [key, n] : s.marks) {
+                if (n <= 0 || n >= (int64_t) prompt.size() || n <= best.tokens) continue;
+                if (conversation_spill_key_at(dig, n, images.data(), images.size()) == key)
+                    best = {SIZE_MAX, n, false, 0, s.id, true};
+            }
+        }
+        return best;
+    }
+
+    // Park a displaced conversation: serialize it into the spill directory, add the manifest record, and free its
+    // RAM (the image is consumed either way).  False is fail-open: the write failed, the state is dropped (the
+    // same loss the pre-disk cache had); no record exists and no half-written file is left behind.
+    bool park(SavedConversation&& image) {
+        last_error_.clear();
+        if (!enabled_ || !spill_ready_) {
+            last_error_ = "the conversation cache is disabled";
+            return false;
+        }
+        if (!wants((int64_t) image.live.ids.size())) {   // --conversation-cache-min-tokens: below the floor,
+            last_error_ = "below the min-tokens floor";  // the park is skipped: nothing written, nothing evicted
+            return false;
+        }
+        if (!image.stage_images.empty()) {   // A-F1: format v1 does not carry a layer split's stage images
+            last_error_ = "a layer split's stage images do not park";
+            ++failed_parks_;   // the refusal drops the state, the same loss as a failed write
+            return false;
+        }
+        Spilled m;
+        m.id = ++spill_seq_;
+        m.tokens = (int64_t) image.live.ids.size();
+        m.geometry = image.geometry;
+        m.cvec = image.cvec;
+        m.loop_key = conversation_loop_key(image);
+        m.bytes = image.bytes();
+        if (!image.live.ids.empty())
+            m.marks.push_back({conversation_spill_key(image.live.ids, image.live.imgs), m.tokens});
+        for (const auto& c : image.checkpoints)
+            if (!c.ids.empty())
+                m.marks.push_back({conversation_spill_key(c.ids, c.imgs), (int64_t) c.ids.size()});
+        m.path = hooks_.dir + "/spill-" + std::to_string(m.id) + ".bin";
+        // Evict-then-admit (requirement 5): before the write, the budget makes room for these bytes (oldest
+        // refs==0 first, pinned records never), so a full directory does not skip the park and the free-space
+        // admission below stays the last resort (fail-open on a genuinely full disk).
+        evict_for_admission(m.bytes);
+        const double t0 = now();
+        std::string error;
+        if (!hooks_.write || !hooks_.write(image, m.path, error)) {
+            ++failed_parks_;
+            last_error_ = error.empty() ? "the park write failed" : error;
+            if (hooks_.remove) hooks_.remove(m.path);   // never a half-written file at the record's path
+            return false;
+        }
+        park_ms_ += (now() - t0) * 1000.0;
+        ++parks_;
+        spilled_bytes_ += m.bytes;
+        spilled_.push_back(std::move(m));
+        // Reconcile the directory against the manifest: a file a restore or a supersede ever left behind
+        // cannot accumulate (the acceptance bound is on the directory, not on the manifest).
+        if (hooks_.reap) {
+            std::vector<std::string> keep;
+            keep.reserve(spilled_.size());
+            for (const auto& s : spilled_) keep.push_back(s.path);
+            size_t bytes = 0;
+            hooks_.reap(keep, bytes);
+            dir_bytes_ = bytes;
+        }
+        return true;
+    }
+
+    // Park the same displaced conversation without a host K/V image: `meta` carries the running state and the
+    // checkpoints, `sources` supplies every K/V layer straight from where it lives.  The file is written through
+    // the aligned block (O_DIRECT where the filesystem takes it), so the host peak is the meta plus one block,
+    // not the whole snapshot.  Fail-open exactly like `park`; the manifest record and the budget use the file's
+    // actual byte count.
+    bool park_streamed(SavedConversation&& meta, std::vector<SessionKvSource>&& sources, size_t image_bytes) {
+        last_error_.clear();
+        if (!enabled_ || !spill_ready_) {
+            last_error_ = "the conversation cache is disabled";
+            return false;
+        }
+        if (!wants((int64_t) meta.live.ids.size())) {
+            last_error_ = "below the min-tokens floor";
+            return false;
+        }
+        if (!meta.stage_images.empty()) {
+            last_error_ = "a layer split's stage images do not park";
+            ++failed_parks_;
+            return false;
+        }
+        Spilled m;
+        m.id = ++spill_seq_;
+        m.tokens = (int64_t) meta.live.ids.size();
+        m.geometry = meta.geometry;
+        m.cvec = meta.cvec;
+        m.loop_key = conversation_loop_key(meta);
+        m.bytes = image_bytes;
+        if (!meta.live.ids.empty())
+            m.marks.push_back({conversation_spill_key(meta.live.ids, meta.live.imgs), m.tokens});
+        for (const auto& c : meta.checkpoints)
+            if (!c.ids.empty())
+                m.marks.push_back({conversation_spill_key(c.ids, c.imgs), (int64_t) c.ids.size()});
+        m.path = hooks_.dir + "/spill-" + std::to_string(m.id) + ".bin";
+        evict_for_admission(m.bytes);
+        const double t0 = now();
+        std::string error;
+        size_t written = 0;
+        if (!hooks_.write_streamed || !hooks_.write_streamed(meta, sources, m.path, written, error)) {
+            ++failed_parks_;
+            last_error_ = error.empty() ? "the park write failed" : error;
+            if (hooks_.remove) hooks_.remove(m.path);
+            return false;
+        }
+        park_ms_ += (now() - t0) * 1000.0;
+        ++parks_;
+        if (written) m.bytes = written;
+        spilled_bytes_ += m.bytes;
+        spilled_.push_back(std::move(m));
+        if (hooks_.reap) {
+            std::vector<std::string> keep;
+            keep.reserve(spilled_.size());
+            for (const auto& s : spilled_) keep.push_back(s.path);
+            size_t bytes = 0;
+            hooks_.reap(keep, bytes);
+            dir_bytes_ = bytes;
+        }
+        return true;
+    }
+
+    // Restore the record with the unique id `id` (an id survives the manifest shifting under drops, which a
+    // capturable index cannot): read its file back, re-verify the state against this prompt token-exactly
+    // (B-F3: the key hash matched, the tokens must too), and hand the image to the caller.  The prompt may be
+    // a strict prefix of the parked state (a rewind): the shared prefix - min(the prompt's usable length, the
+    // state's) tokens - is what is verified and what `*mount_tokens` reports (the deepest checkpoint at or
+    // below the prompt boundary, or the whole live state when it fits); the caller mounts the state there.
+    // Triage on failure: an admission refusal keeps the file and the record (WARNING only - refused is not
+    // corrupt, B-F2); a verification miss or a corrupt/foreign-identity read deletes both, so a poisoned
+    // entry cannot match again; a rewind with no mountable checkpoint keeps both too (the file is intact).
+    template<class Token>
+    bool restore_spilled_exact(uint64_t id, int64_t tokens, const std::vector<Token>& prompt,
+                               const std::vector<ConversationImageKey>& images, SavedConversation& out,
+                               int64_t* mount_tokens = nullptr, uint64_t loop_key = 0) {
+        out = {};
+        if (mount_tokens) *mount_tokens = 0;
+        size_t index = spilled_.size();
+        for (size_t i = 0; i < spilled_.size(); ++i)
+            if (spilled_[i].id == id) { index = i; break; }
+        if (index == spilled_.size()) {
+            last_error_ = "the manifest record is gone (dropped while this conversation was being parked)";
+            return false;
+        }
+        if (spilled_[index].loop_key != loop_key) {
+            last_error_ = "the parked conversation uses a different Loop execution mode";
+            return false;
+        }
+        bool refused = false;
+        std::string error;
+        const bool ok = hooks_.read && hooks_.read(spilled_[index].path, out, error, refused);
+        if (!ok) {
+            last_error_ = error.empty() ? "the session file does not read back (corrupt or a foreign identity)"
+                                        : error;
+            if (refused) {   // B-F2: the RAM admission turned the read down; the file and its record stay
+                ++refused_restores_;
+                return false;
+            }
+            drop_spilled(index);
+            return false;
+        }
+        if (conversation_loop_key(out) != spilled_[index].loop_key || out.cvec != spilled_[index].cvec) {
+            last_error_ = "the session file's execution mode differs from its manifest";
+            drop_spilled(index);
+            out = {};
+            return false;
+        }
+        // B-F3: the verified prefix.  The last prompt token starts the next verify window, so a prefix may
+        // cover at most prompt.size() - 1 tokens of any state.
+        const int64_t cap = (int64_t) prompt.size() - 1;
+        auto prefix_ok = [&](const ConversationCheckpoint& c, int64_t limit, int64_t& m) {
+            m = std::min<int64_t>((int64_t) c.ids.size(), limit);
+            if (m <= 0 || !std::equal(c.ids.begin(), c.ids.begin() + m, prompt.begin())) return false;
+            size_t j = 0;
+            for (const auto& image : images) {
+                if (image.start >= m) continue;
+                if (j == c.imgs.size() || !(c.imgs[j++] == image)) return false;
+            }
+            return j == c.imgs.size();
+        };
+        int64_t verified = 0;   // the longest token-verified prefix (B-F3's gate)
+        int64_t mount = 0;      // the longest verified prefix a mountable state carries
+        auto check = [&](const ConversationCheckpoint& c, bool mountable) {
+            int64_t m = 0;
+            if (!prefix_ok(c, cap, m)) return;
+            if (m > verified) verified = m;
+            // a state is mountable only whole (its saved running state is): a live state longer than the
+            // prompt verifies its shared prefix but cannot mount; a checkpoint at or below the boundary can
+            if (mountable && m == (int64_t) c.ids.size() && m > mount) mount = m;
+        };
+        check(out.live, true);
+        for (const auto& c : out.checkpoints) check(c, true);
+        (void) tokens;   // the verified prefix stands on its own token equality, on whichever state carries it
+        if (verified <= 0) {
+            last_error_ = "the restored state does not match the prompt token-exactly (verification miss: "
+                          "a key-hash collision or a stale manifest index)";
+            drop_spilled(index);
+            return false;
+        }
+        if (mount <= 0) {   // intact file, nothing to mount: keep the file and the record (B-F2)
+            last_error_ = "the parked conversation is longer than this prompt and holds no checkpoint at or "
+                          "before its boundary";
+            return false;
+        }
+        if (mount_tokens) *mount_tokens = mount;
+        ++spilled_restores_;
+        if (hooks_.remove) hooks_.remove(spilled_[index].path);   // the file was consumed: it must not leak on the disk
+        spilled_bytes_ -= spilled_[index].bytes;
+        spilled_.erase(spilled_.begin() + (std::ptrdiff_t) index);
+        return true;
+    }
+
+    // #342: drop the parked records the outgoing conversation (its live tokens and checkpoint chain) supersedes:
+    // the same conversation a turn back, whose checkpoints the outgoing chain still holds - any mark (the live
+    // state's or a checkpoint's) that the outgoing chain reproduces at that depth makes the record stale, so all it adds
+    // is the tail the client rewrote (the reply as it was generated, before the next request re-rendered it) and
+    // checkpoints older than that one.  A record with no matching mark, or with no marks at all (another
+    // conversation that only shares the system prompt's root with it), is kept.  Returns
+    // how many were dropped.
+    size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+        size_t dropped = 0;
+        if (!spilled_.empty()) {
+            std::vector<uint64_t> dig;
+            conversation_spill_prefix_digests(ids.begin(), ids.end(), dig);
+            auto chain_key = [&](int64_t n, const ConversationImageKey* imgs, size_t n_imgs) {
+                if (n <= 0 || n > (int64_t) ids.size()) return uint64_t(0);
+                return conversation_spill_key_at(dig, n, imgs, n_imgs);
+            };
+            for (size_t i = spilled_.size(); i-- > 0;) {
+                const auto& s = spilled_[i];
+                if (s.cvec != cvec || s.loop_key != loop_key) continue;
+                bool stale = false;
+                // ANY mark the outgoing chain reproduces at that depth makes the record stale: a thinking
+                // conversation re-renders the tail every turn, so the deepest mark sits in the rewritten
+                // region and never compares equal - a shallower mark (before the fork) still hits.  Two
+                // different conversations cannot share a key on a non-empty prefix, so this cannot drop a
+                // record that only shares the system root.
+                for (const auto& [key, n] : s.marks) {
+                    if (n <= 0) continue;
+                    if (chain_key(n, images.data(), images.size()) == key) { stale = true; break; }
+                    for (const auto& k : checkpoints)
+                        if ((int64_t) k.ids.size() == n &&
+                            conversation_spill_key(k.ids, k.imgs) == key) { stale = true; break; }
+                    if (stale) break;
+                }
+                if (stale) {
+                    if (dropped_tokens) dropped_tokens->push_back((size_t) s.tokens);
+                    drop_spilled(i);
+                    ++dropped;
+                }
+            }
+        }
+        superseded_ += dropped;
+        return dropped;
+    }
+
+    // Retain only the restored K/V buffers, not duplicate running checkpoints, for the next park's capture.
+    // This retention is transient (it dies with the next park or take_reuse) and capped by `reuse_budget`.
+    // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
+    void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+#ifdef STRATA_WITH_LOOP
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                uint64_t loop_key = 0) {
+#else
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+#endif
+        reuse_ = {};
+#ifdef STRATA_WITH_LOOP
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+#else
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+#endif
+        if (enabled() && reuse_budget_ != 0 && candidate.bytes() <= reuse_budget_) reuse_ = std::move(candidate);
+    }
+    void limit_reuse(int64_t first_dirty) {
+        reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
+        for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
+        if (reuse_.unchanged_tokens <= 0) reuse_ = {};
+    }
+    ConversationKvReuse take_reuse() { return std::exchange(reuse_, {}); }
+    // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
+    // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
+    // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+    template<class Token>
+#ifdef STRATA_WITH_LOOP
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+#else
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+#endif
+        ConversationKvReuse r = std::exchange(reuse_, {});
+#ifdef STRATA_WITH_LOOP
+        if (r.loop_key != loop_key) return {};
+#endif
+        const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
+        int64_t same = 0;
+        while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+        r.unchanged_tokens = std::min(r.unchanged_tokens, same);
+        for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
+        if (r.unchanged_tokens <= 0) return {};
+        return r;
+    }
+    size_t retained_bytes() const { return reuse_.bytes(); }
+    int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
+    // take_reuse_for can use a positive prefix exactly when the first tokens match.
+    template<class Token>
+#ifdef STRATA_WITH_LOOP
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
+        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+#else
+    bool has_reuse_for(const std::vector<Token>& live) const {
+        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+#endif
+               (int64_t) reuse_.ids.front() == (int64_t) live.front();
+    }
+    // ---- manifest persistence: survive a restart (the restart-survival patch) ------------------------
+    // Phase one cleared the spill directory at startup and the RAM manifest died with the process; now the
+    // manifest is dumped beside the parked files (the engine writes the blob) and adopted at the next start,
+    // so a returning prompt can restore a conversation the previous run parked.  Fail-open throughout: a
+    // missing, unreadable or malformed dump is "no manifest" (the caller clears the directory as before),
+    // and a record whose file is not in `present` (file names) is dropped at adoption.
+    std::vector<uint8_t> dump_manifest() const {
+        ConversationManifestWriter w;
+        static const char kMagic[8] = {'S', 'T', 'C', 'M', 'A', 'N', 'P', '1'};
+        w.blob(kMagic, 8);
+        const bool has_loop = std::any_of(spilled_.begin(), spilled_.end(), [](const Spilled& s) { return s.loop_key != 0; });
+        w.u32(has_loop ? 2 : 1);
+        w.u32(0);   // reserved
+        w.u64(spill_seq_);
+        w.u64(spilled_.size());
+        for (const auto& s : spilled_) {
+            w.u64(s.id);
+            w.i64(s.tokens);
+            w.u8(s.cvec ? 1 : 0);
+            for (int k = 0; k < 7; ++k) w.u8(0);   // pad to 8
+            if (has_loop) w.u64(s.loop_key);
+            w.u64(s.bytes);
+            for (int64_t g : s.geometry) w.i64(g);
+            w.u64(s.marks.size());
+            for (const auto& [key, n] : s.marks) {
+                w.u64(key);
+                w.i64(n);
+            }
+            const std::string leaf = conversation_manifest_leaf(s.path);
+            w.u64(leaf.size());
+            w.blob(leaf.data(), leaf.size());
+        }
+        w.u64(conversation_manifest_checksum(w.bytes.data(), w.bytes.size()));
+        return std::move(w.bytes);
+    }
+    bool adopt_manifest(const std::vector<uint8_t>& blob, const std::vector<std::string>& present,
+                        std::string& error) {
+        ConversationManifestReader r{blob.data(), blob.size()};
+        const uint8_t* m = r.take(8);
+        if (!m || std::string(reinterpret_cast<const char*>(m), 8) != "STCMANP1") {
+            error = "not a parked manifest";
+            return false;
+        }
+        const uint32_t version = r.u32();
+        if (version < 1 || version > 2) { error = "unsupported parked manifest version"; return false; }
+        (void) r.u32();
+        const uint64_t seq = r.u64();
+        const uint64_t count = r.u64();
+        if (!r.ok || count > 65536) { error = "malformed parked manifest header"; return false; }
+        std::deque<Spilled> records;
+        for (uint64_t i = 0; i < count; ++i) {
+            Spilled s;
+            s.id = r.u64();
+            s.tokens = r.i64();
+            s.cvec = r.u8() != 0;
+            for (int k = 0; k < 7; ++k) (void) r.u8();
+            if (version >= 2) s.loop_key = r.u64();
+            s.bytes = (size_t) r.u64();
+            for (int64_t& g : s.geometry) g = r.i64();
+            const uint64_t marks = r.u64();
+            if (!r.ok || marks > 4096) { error = "malformed parked record"; return false; }
+            for (uint64_t k = 0; k < marks; ++k) {
+                const uint64_t key = r.u64();
+                const int64_t n = r.i64();
+                s.marks.push_back({key, n});
+            }
+            const uint64_t path_len = r.u64();
+            if (!r.ok || path_len == 0 || path_len > 4096) { error = "malformed parked record"; return false; }
+            const uint8_t* p = r.take((size_t) path_len);
+            if (!p) { error = "malformed parked record"; return false; }
+            const std::string leaf(reinterpret_cast<const char*>(p), (size_t) path_len);
+            if (leaf.find('/') != std::string::npos || leaf.find('\\') != std::string::npos) {
+                error = "malformed parked path";
+                return false;
+            }
+            s.path = hooks_.dir.empty() ? leaf : hooks_.dir + "/" + leaf;
+            records.push_back(std::move(s));
+        }
+        const uint64_t sum = r.u64();
+        if (!r.ok || r.off != blob.size()) { error = "malformed parked manifest tail"; return false; }
+        if (conversation_manifest_checksum(blob.data(), blob.size() - 8) != sum) {
+            error = "parked manifest checksum mismatch";
+            return false;
+        }
+        std::deque<Spilled> kept;
+        for (auto& s : records) {
+            bool here = false;
+            for (const auto& p : present)
+                if (p == conversation_manifest_leaf(s.path)) { here = true; break; }
+            if (here) kept.push_back(std::move(s));
+        }
+        uint64_t max_id = seq;
+        size_t bytes = 0;
+        for (const auto& s : kept) {
+            max_id = std::max(max_id, s.id);
+            bytes += s.bytes;
+        }
+        spilled_ = std::move(kept);
+        spill_seq_ = max_id;   // the next park's id continues past the adopted ones
+        spilled_bytes_ = bytes;
+        // R4-capacity: an adopted set over the spill budget is evicted at once — nothing is pinned at boot,
+        // so refs==0 (all) evict oldest-park-first (the manifest's order), each eviction deleting the file
+        // with the record. The caller's keep-list and any future dump then reflect the evicted set.
+        evict_to_budget();
+        return true;
+    }
+    // The parked files' names, for the startup keep-list of the directory clear.
+    std::vector<std::string> spilled_files() const {
+        std::vector<std::string> v;
+        v.reserve(spilled_.size());
+        for (const auto& s : spilled_) v.push_back(conversation_manifest_leaf(s.path));
+        return v;
+    }
+
+private:
+    void drop_spilled(size_t index) {
+        if (hooks_.remove) hooks_.remove(spilled_[index].path);
+        spilled_bytes_ -= spilled_[index].bytes;
+        spilled_.erase(spilled_.begin() + (std::ptrdiff_t) index);
+    }
+
+    double now() const { return spill_clock_ ? spill_clock_() : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+    bool enabled_ = false;
+    size_t reuse_budget_ = 0;
+    size_t spill_dir_budget_ = 0;   // R4-capacity: the spill directory's byte cap (0 = unbounded)
+    int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    ConversationKvReuse reuse_;
+    SpillHooks hooks_;
+    bool spill_ready_ = false;
+    std::function<double()> spill_clock_;
+    std::deque<Spilled> spilled_;           // the RAM manifest: oldest park first
+    uint64_t spill_seq_ = 0;
+    size_t parks_ = 0, failed_parks_ = 0, spilled_bytes_ = 0, spilled_restores_ = 0, refused_restores_ = 0,
+           superseded_ = 0, evictions_ = 0;
+    size_t dir_bytes_ = 0;
+    double park_ms_ = 0;
+    std::string last_error_;
+};
+
+// Keep the original RAM/SSD policy for configurations without an explicit disk cache directory.
+class ConversationCache : public ConversationRamCache {
+public:
+    using Match = ConversationMatch;
+    using SpillHooks = ConversationDiskCache::SpillHooks;
+
+    ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0,
+                      bool disk_authoritative = false, size_t spill_dir_budget = 0)
+        : ConversationRamCache(disk_authoritative ? 0 : budget, disk_authoritative ? 0 : slots, min_tokens),
+          disk_authoritative_(disk_authoritative),
+          disk_(disk_authoritative, budget, spill_dir_budget, min_tokens) {}
+
+    bool enabled() const { return disk_authoritative_ ? disk_.enabled() : ConversationRamCache::enabled(); }
+    size_t bytes() const { return disk_authoritative_ ? disk_.bytes() : ConversationRamCache::bytes(); }
+    size_t resident_bytes() const { return disk_authoritative_ ? disk_.bytes() : ConversationRamCache::resident_bytes(); }
+    size_t size() const { return disk_authoritative_ ? disk_.spilled_entries() : ConversationRamCache::size(); }
+    size_t evictions() const { return disk_authoritative_ ? disk_.evictions() : ConversationRamCache::evictions(); }
+    int64_t longest_tokens() const { return disk_authoritative_ ? disk_.longest_tokens() : ConversationRamCache::longest_tokens(); }
+    size_t clear() { return disk_authoritative_ ? disk_.clear() : ConversationRamCache::clear(); }
+    bool put(SavedConversation&& image, size_t held = 0) {
+        return disk_authoritative_ ? disk_.park(std::move(image)) : ConversationRamCache::put(std::move(image), held);
+    }
+
+    template<class Token>
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+               bool cvec, uint64_t loop_key = 0) const {
+        if (disk_authoritative_) return best_spilled(prompt, images, cvec, loop_key);
+#ifdef STRATA_WITH_LOOP
+        return ConversationRamCache::best(prompt, images, cvec, loop_key);
+#else
+        return ConversationRamCache::best(prompt, images, cvec);
+#endif
+    }
+    template<class Token>
+    Match best_spilled(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                       bool cvec, uint64_t loop_key = 0) const {
+        return disk_.best(prompt, images, cvec, loop_key);
+    }
+
+    size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+        if (disk_authoritative_) return disk_.drop_superseded(ids, images, checkpoints, cvec, dropped_tokens, loop_key);
+#ifdef STRATA_WITH_LOOP
+        return ConversationRamCache::drop_superseded(ids, images, checkpoints, cvec, dropped_tokens, loop_key);
+#else
+        return ConversationRamCache::drop_superseded(ids, images, checkpoints, cvec, dropped_tokens);
+#endif
+    }
+
+    void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                uint64_t loop_key = 0) {
+#ifdef STRATA_WITH_LOOP
+        if (disk_authoritative_) disk_.retain(std::move(kv), tokens, std::move(stage_kv), std::move(ids), loop_key);
+        else ConversationRamCache::retain(std::move(kv), tokens, std::move(stage_kv), std::move(ids), loop_key);
+#else
+        (void) loop_key;
+        if (disk_authoritative_) disk_.retain(std::move(kv), tokens, std::move(stage_kv), std::move(ids));
+        else ConversationRamCache::retain(std::move(kv), tokens, std::move(stage_kv), std::move(ids));
+#endif
+    }
+    void limit_reuse(int64_t first_dirty) {
+        if (disk_authoritative_) disk_.limit_reuse(first_dirty);
+        else ConversationRamCache::limit_reuse(first_dirty);
+    }
+    ConversationKvReuse take_reuse() { return disk_authoritative_ ? disk_.take_reuse() : ConversationRamCache::take_reuse(); }
+    template<class Token>
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+#ifdef STRATA_WITH_LOOP
+        return disk_authoritative_ ? disk_.take_reuse_for(live, loop_key) : ConversationRamCache::take_reuse_for(live, loop_key);
+#else
+        (void) loop_key;
+        return disk_authoritative_ ? disk_.take_reuse_for(live) : ConversationRamCache::take_reuse_for(live);
+#endif
+    }
+    template<class Token>
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
+#ifdef STRATA_WITH_LOOP
+        return disk_authoritative_ ? disk_.has_reuse_for(live, loop_key) : ConversationRamCache::has_reuse_for(live, loop_key);
+#else
+        (void) loop_key;
+        return disk_authoritative_ ? disk_.has_reuse_for(live) : ConversationRamCache::has_reuse_for(live);
+#endif
+    }
+    size_t retained_bytes() const {
+        return disk_authoritative_ ? disk_.retained_bytes() : ConversationRamCache::retained_bytes();
+    }
+    int64_t retained_tokens() const {
+        return disk_authoritative_ ? disk_.retained_tokens() : ConversationRamCache::retained_tokens();
+    }
+
+    void set_spill_hooks(SpillHooks hooks) { disk_.set_spill_hooks(std::move(hooks)); }
+    bool spill_ready() const { return disk_.spill_ready(); }
+    bool park(SavedConversation&& image) { return disk_.park(std::move(image)); }
+    bool park_streamed(SavedConversation&& meta, std::vector<SessionKvSource>&& sources, size_t image_bytes) {
+        return disk_.park_streamed(std::move(meta), std::move(sources), image_bytes);
+    }
+    template<class Token>
+    bool restore_spilled_exact(uint64_t id, int64_t tokens, const std::vector<Token>& prompt,
+                               const std::vector<ConversationImageKey>& images, SavedConversation& out,
+                               int64_t* mount_tokens = nullptr, uint64_t loop_key = 0) {
+        return disk_.restore_spilled_exact(id, tokens, prompt, images, out, mount_tokens, loop_key);
+    }
+    size_t parks() const { return disk_.parks(); }
+    size_t failed_parks() const { return disk_.failed_parks(); }
+    size_t spilled_entries() const { return disk_.spilled_entries(); }
+    size_t spilled_bytes() const { return disk_.spilled_bytes(); }
+    size_t spilled_restores() const { return disk_.spilled_restores(); }
+    size_t refused_restores() const { return disk_.refused_restores(); }
+    double park_ms() const { return disk_.park_ms(); }
+    size_t dir_bytes() const { return disk_.dir_bytes(); }
+    size_t max_snapshot_bytes() const { return disk_.max_snapshot_bytes(); }
+    const std::string& last_error() const { return disk_.last_error(); }
+    size_t ref(uint64_t id) { return disk_.ref(id); }
+    void unref(uint64_t id) { disk_.unref(id); }
+    size_t evict_for_admission(size_t incoming) { return disk_.evict_for_admission(incoming); }
+    size_t evict_to_budget() { return disk_.evict_to_budget(); }
+    std::vector<uint8_t> dump_manifest() const { return disk_.dump_manifest(); }
+    bool adopt_manifest(const std::vector<uint8_t>& blob, const std::vector<std::string>& present,
+                        std::string& error) { return disk_.adopt_manifest(blob, present, error); }
+    std::vector<std::string> spilled_files() const { return disk_.spilled_files(); }
+
+private:
+    bool disk_authoritative_;
+    ConversationDiskCache disk_;
 };
 
 } // namespace strata::core

@@ -349,6 +349,18 @@ int main() {
         const fs::path p = dir / "streamed.bin";
         check(session_file_write(p.string(), meta, sources, id, written, error), "streamed write succeeds");
         check(slurp(p) == image, "streamed write equals the captured-image write");
+        // the parallel writer must produce the same bytes as the serial one: same layout, same hash walk
+        {
+            const fs::path a = dir / "serial.bin", b = dir / "parallel.bin";
+            set_env("STRATA_SESSION_PARALLEL", "0");
+            check(session_file_write(a.string(), meta, sources, id, written, error), "serial write succeeds");
+            set_env("STRATA_SESSION_PARALLEL", "1");
+            set_env("STRATA_PARK_WORKERS", "4");
+            check(session_file_write(b.string(), meta, sources, id, written, error), "parallel write succeeds");
+            check(slurp(a) == slurp(b), "parallel write equals serial write byte for byte");
+            set_env("STRATA_SESSION_PARALLEL", nullptr);
+            set_env("STRATA_PARK_WORKERS", nullptr);
+        }
         // a failing source leaves no file
         auto broken = sources;
         broken[1].read = [](size_t, size_t, void*, size_t) { return false; };
@@ -818,6 +830,76 @@ int main() {
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
 #endif
+
+    // spill restore (conversation cache): a file saved under another identity refuses before the payload parses
+    {
+        SavedConversation back;
+        size_t n = 0;
+        SessionStatus st;
+        const SessionFileIdentity other{0x9999888877776666ull, 0x5555444433332222ull};
+        check(!session_file_read(good.string(), other, back, n, error, {}, &st) &&
+              st.error == SessionError::invalid && back.live.ids.empty(),
+              "a foreign identity is refused before the payload is parsed");
+    }
+    // spill-to-session-file phase one: a restart clears the spill directory (own files only)
+    {
+        const fs::path spill = dir / "spill-dir";
+        fs::create_directories(spill / "sub");
+        spit(spill / "spill-abc-1.bin", std::vector<char>(5, 'x'));
+        spit(spill / "spill-def-2.bin", std::vector<char>(5, 'y'));
+        spit(spill / "spill-ghi-3.bin", std::vector<char>(5, 'z'));
+        spit(spill / ".spill-7.deadbeef.tmp", std::vector<char>(3, 't'));   // a crashed write's temporary orphan
+        spit(spill / ".spill-8.tmp", std::vector<char>(3, 'u'));            // the prefix without a suffix: kept
+        spit(spill / "keep.txt", std::vector<char>(2, 'k'));
+        spit(spill / "sub" / "spill-jkl-4.bin", std::vector<char>(5, 'w'));
+        std::string clear_error;
+        const size_t removed = conversation_spill_clear_dir(spill.string(), "spill-", clear_error);
+        check(removed == 4 && clear_error.empty(), "the restart clears the spill files and the temporary orphans");
+        check(!fs::exists(spill / ".spill-7.deadbeef.tmp"), "the temporary orphan is gone");
+        check(fs::exists(spill / ".spill-8.tmp"), "a dot file that is not a write's temporary is left alone");
+        check(!fs::exists(spill / "spill-abc-1.bin") && !fs::exists(spill / "spill-def-2.bin") &&
+              !fs::exists(spill / "spill-ghi-3.bin"), "the spill files are gone");
+        check(fs::exists(spill / "keep.txt") && fs::exists(spill / "sub" / "spill-jkl-4.bin"),
+              "foreign files and subfolders are left alone");
+        check(conversation_spill_clear_dir((dir / "absent-spill").string(), "spill-", clear_error) == 0 &&
+              clear_error.empty(), "an absent spill directory is not an error");
+    }
+    // the restart-survival patch: the clear that keeps named files, and the manifest blob's round trip
+    {
+        const fs::path spill = dir / "spill-keep";
+        fs::create_directories(spill);
+        spit(spill / "spill-1.bin", std::vector<char>(5, 'a'));
+        spit(spill / "spill-2.bin", std::vector<char>(5, 'b'));
+        spit(spill / "spill-3.bin", std::vector<char>(5, 'c'));
+        spit(spill / ".spill-9.feedface.tmp", std::vector<char>(3, 't'));
+        std::string e;
+        const std::vector<std::string> keep{"spill-1.bin", "spill-3.bin"};
+        const size_t removed = conversation_spill_clear_dir_except(spill.string(), "spill-", keep, e);
+        check(removed == 2 && e.empty(), "clear_dir_except: the orphan and the unnamed file go");
+        check(fs::exists(spill / "spill-1.bin") && fs::exists(spill / "spill-3.bin"),
+              "clear_dir_except: the named files survive");
+        check(!fs::exists(spill / "spill-2.bin") && !fs::exists(spill / ".spill-9.feedface.tmp"),
+              "clear_dir_except: the unnamed file and the temporary orphan are gone");
+        check(conversation_spill_clear_dir_except(spill.string(), "spill-", {}, e) == 2 && e.empty(),
+              "clear_dir_except with no keep: the phase-one clear");
+        check(!fs::exists(spill / "spill-1.bin") && !fs::exists(spill / "spill-3.bin"),
+              "clear_dir_except: everything that is ours is gone now");
+    }
+    {
+        const fs::path mp = dir / "parked-manifest-v1.bin";
+        const std::vector<uint8_t> blob{1, 2, 3, 4, 5};
+        std::string e;
+        check(conversation_manifest_write(mp.string(), blob, e) && e.empty(), "manifest: writes");
+        std::vector<uint8_t> back;
+        check(conversation_manifest_read(mp.string(), back, e) && back == blob, "manifest: reads back byte-exact");
+        check(conversation_manifest_write(mp.string(), std::vector<uint8_t>{9}, e), "manifest: rewrites over");
+        check(conversation_manifest_read(mp.string(), back, e) && back == std::vector<uint8_t>{9},
+              "manifest: the rewrite replaced the old blob");
+        check(!conversation_manifest_read((dir / "absent-manifest.bin").string(), back, e) && back.empty(),
+              "manifest: a missing file reads as no-manifest");
+        (void) conversation_spill_clear_dir(dir.string(), "spill-", e);
+        check(fs::exists(mp), "manifest: the phase-one clear never touches the manifest file");
+    }
 
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
