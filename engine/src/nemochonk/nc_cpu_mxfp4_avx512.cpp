@@ -130,7 +130,45 @@ void panel_rows_mx(const uint8_t* packed_base, size_t packed_stride,
         }
         return;
     }
-    for (int r = 0; r < nrows; ++r) {
+    // 2 rows x M tokens: the two weight rows stay live together, and each de-interleaved activation block is
+    // consumed by both rows in the same block iteration (the second row's reads hit L1). Per-(row, token)
+    // accumulation order is identical to the 1-row loop (bit-exact).
+    int r = 0;
+    for (; r + 1 < nrows; r += 2) {
+        const uint8_t* w0 = packed_base + static_cast<size_t>(r) * packed_stride;
+        const uint8_t* w1 = w0 + packed_stride;
+        const uint8_t* s0 = scale_base + static_cast<size_t>(r) * scale_stride;
+        const uint8_t* s1 = s0 + scale_stride;
+        __m512 acc0[M], acc1[M];
+        for (int m = 0; m < M; ++m) {
+            acc0[m] = _mm512_setzero_ps();
+            acc1[m] = _mm512_setzero_ps();
+        }
+        for (int b = 0; b < nb; ++b) {
+            const __m512i v0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + 16 * b)));
+            const __m512 wl0 = _mm512_permutexvar_ps(v0, lut);
+            const __m512 wh0 = _mm512_permutexvar_ps(_mm512_srli_epi32(v0, 4), lut);
+            const __m512i v1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + 16 * b)));
+            const __m512 wl1 = _mm512_permutexvar_ps(v1, lut);
+            const __m512 wh1 = _mm512_permutexvar_ps(_mm512_srli_epi32(v1, 4), lut);
+            const __m512 vs0 = e8m0_scale_512(s0[b]);
+            const __m512 vs1 = e8m0_scale_512(s1[b]);
+            const int off = 32 * b;
+            for (int m = 0; m < M; ++m) {
+                const __m512 xe = _mm512_load_ps(xps[m] + off);
+                const __m512 xo = _mm512_load_ps(xps[m] + off + 16);
+                const __m512 blk0 = _mm512_fmadd_ps(wh0, xo, _mm512_mul_ps(wl0, xe));
+                acc0[m] = _mm512_fmadd_ps(blk0, vs0, acc0[m]);
+                const __m512 blk1 = _mm512_fmadd_ps(wh1, xo, _mm512_mul_ps(wl1, xe));
+                acc1[m] = _mm512_fmadd_ps(blk1, vs1, acc1[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            out_ptrs[m][r]     = _mm512_reduce_add_ps(acc0[m]);
+            out_ptrs[m][r + 1] = _mm512_reduce_add_ps(acc1[m]);
+        }
+    }
+    if (r < nrows) {
         const uint8_t* w = packed_base + static_cast<size_t>(r) * packed_stride;
         const uint8_t* sc = scale_base + static_cast<size_t>(r) * scale_stride;
         __m512 acc[M];
