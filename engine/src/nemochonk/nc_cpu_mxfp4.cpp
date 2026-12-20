@@ -19,6 +19,9 @@
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #endif
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -62,7 +65,60 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avx512() noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    const bool osxsave = (ecx & (1u << 27)) != 0;
+    const bool avx     = (ecx & (1u << 28)) != 0;
+    const bool f16c    = (ecx & (1u << 29)) != 0;
+    const bool fma     = (ecx & (1u << 12)) != 0;
+    if (!osxsave || !avx || !f16c || !fma) return false;
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
+    __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+    const bool avx2   = (ebx & (1u << 5)) != 0;
+    const bool bmi2   = (ebx & (1u << 8)) != 0;
+    const bool avx512f  = (ebx & (1u << 16)) != 0;
+    const bool avx512dq = (ebx & (1u << 17)) != 0;
+    const bool avx512bw = (ebx & (1u << 30)) != 0;
+    const bool avx512vl = (ebx & (1u << 31)) != 0;
+    if (!avx2 || !bmi2 || !avx512f || !avx512dq || !avx512bw || !avx512vl) return false;
+    unsigned int xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0) : "memory");
+    const unsigned long long xcr0 = ((unsigned long long)xcr0_hi << 32) | xcr0_lo;
+    // XMM/YMM state (bits 1,2) + opmask/ZMM_Hi256/Hi16_ZMM state (bits 5,6,7)
+    return (xcr0 & 0xE6ULL) == 0xE6ULL;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx     = (regs[2] & (1 << 28)) != 0;
+    const bool f16c    = (regs[2] & (1 << 29)) != 0;
+    const bool fma     = (regs[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !f16c || !fma) return false;
+    __cpuidex(regs, 7, 0);
+    const bool avx2 = (regs[1] & (1 << 5)) != 0;
+    const bool bmi2 = (regs[1] & (1 << 8)) != 0;
+    const bool avx512f  = (regs[1] & (1 << 16)) != 0;
+    const bool avx512dq = (regs[1] & (1 << 17)) != 0;
+    const bool avx512bw = (regs[1] & (1 << 30)) != 0;
+    const bool avx512vl = (regs[1] & (1 << 31)) != 0;
+    if (!avx2 || !bmi2 || !avx512f || !avx512dq || !avx512bw || !avx512vl) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    return (xcr0 & 0xE6ULL) == 0xE6ULL;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avx512()) return "avx512-fma";
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
@@ -94,6 +150,29 @@ static inline float clamped_relu2_scalar(float x, float clamp_scale) noexcept {
     float c = clamp_scale * std::tanh(x / clamp_scale);
     c = bf16_round_f32(c);
     return c > 0.0f ? bf16_round_f32(c * c) : 0.0f;
+}
+
+// Runtime-dispatched in-place (or out-of-place) bf16-rounded clamped relu^2 over n elements.
+static inline void clamped_relu2_post(bool use_avx512, bool use_avx2,
+                                      const float* src, float* dst, int n, float clamp_scale) noexcept {
+    if (n <= 0) return;
+#if defined(NC_HAVE_AVX512_TU)
+    if (use_avx512) {
+        nc_clamped_relu2_avx512_impl(src, dst, n, clamp_scale);
+        return;
+    }
+#else
+    (void)use_avx512;
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+    if (use_avx2) {
+        nc_clamped_relu2_avx2_impl(src, dst, n, clamp_scale);
+        return;
+    }
+#else
+    (void)use_avx2;
+#endif
+    for (int i = 0; i < n; ++i) dst[i] = clamped_relu2_scalar(src[i], clamp_scale);
 }
 
 static inline strata::quant::sk::SkCode fmt_to_sk(ExpertFmt f) noexcept {
@@ -166,6 +245,11 @@ static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scal
 
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
                          const float* x, int K) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (nc_cpu_has_avx512()) {
+        return nc_mxfp4_dot_f32_avx512_impl(packed_row, scale_row, x, K);
+    }
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
@@ -606,6 +690,7 @@ int nc_auto_cpu_threads() {
 
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
+    use_avx512_ = nc_cpu_has_avx512();
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
     } else {
@@ -786,6 +871,21 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int ioff = grp_inter_off_[g_i];
 
             if (grp.fmt == ExpertFmt::MXFP4) {
+#if defined(NC_HAVE_AVX512_TU)
+                if (use_avx512_) {
+                    const int nrows = r1 - r0;
+                    const float* x_ptrs[8];
+                    float* out_ptrs[8];
+                    for (int m = 0; m < cnt; ++m) {
+                        x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
+                        out_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                    }
+                    nc_mxfp4_panel_avx512_impl(
+                        grp.w1_packed + static_cast<size_t>(r0) * w1_pstride, w1_pstride,
+                        grp.w1_scale  + static_cast<size_t>(r0) * w1_sstride, w1_sstride,
+                        x_ptrs, cnt, nrows, H, out_ptrs);
+                } else
+#endif
                 if (cnt == 1) {
                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
@@ -797,16 +897,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
                             x, H, o4);
-                        dst[r + 0] = clamped_relu2_scalar(o4[0], cur_clamp_);
-                        dst[r + 1] = clamped_relu2_scalar(o4[1], cur_clamp_);
-                        dst[r + 2] = clamped_relu2_scalar(o4[2], cur_clamp_);
-                        dst[r + 3] = clamped_relu2_scalar(o4[3], cur_clamp_);
+                        dst[r + 0] = o4[0];
+                        dst[r + 1] = o4[1];
+                        dst[r + 2] = o4[2];
+                        dst[r + 3] = o4[3];
                     }
                     for (; r < r1; ++r) {
-                        dst[r] = clamped_relu2_scalar(
-                            mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
-                                               grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H),
-                            cur_clamp_);
+                        dst[r] = mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                                   grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H);
                     }
                 } else {
                     const float* x_ptrs[8];
@@ -819,7 +917,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
                             x_ptrs, cnt, H, om);
                         for (int m = 0; m < cnt; ++m) {
-                            inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                            inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                         }
                     }
                 }
@@ -834,7 +932,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 for (int r = r0; r < r1; ++r) {
                     nc_kquant_row_multi_tok_cpu(grp.w1_qtype, grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
                     for (int m = 0; m < cnt; ++m) {
-                        inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                        inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                     }
                 }
             } else {
@@ -848,7 +946,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (int r = r0; r < r1; ++r) {
                         float v = strata::quant::sk::dot_sk_q8_1_row(
                             grp.w1_packed + static_cast<size_t>(r) * row_bytes, code, qx, static_cast<size_t>(H));
-                        dst[r] = clamped_relu2_scalar(v, cur_clamp_);
+                        dst[r] = v;
                     }
                 } else {
                     qx_grp.resize(static_cast<size_t>(cnt) * q8_per_H);
@@ -865,9 +963,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (int m = 0; m < cnt; ++m) {
                         float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
                         const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
-                        for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(src[j], cur_clamp_);
+                        std::memcpy(dst, src, static_cast<size_t>(nrows) * sizeof(float));
                     }
                 }
+            }
+            // Vectorized bf16-rounded clamped relu^2 over every token row of this tile (all formats).
+            for (int m = 0; m < cnt; ++m) {
+                float* row = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                clamped_relu2_post(use_avx512_, use_avx2_, row, row, r1 - r0, cur_clamp_);
             }
         }
     } else if (p == 2) {
@@ -901,6 +1004,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         std::vector<float> rot_tmp;
         std::vector<strata::quant::sk::BlockQ8_1_G64> qi_tmp;
         std::vector<float> sk_tile_out;
+        std::vector<float> panel_buf;
         int cached_sk_grp = -1;
 
         while (true) {
@@ -914,6 +1018,29 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int ioff = grp_inter_off_[g_i];
 
             if (grp.fmt == ExpertFmt::MXFP4) {
+#if defined(NC_HAVE_AVX512_TU)
+                if (use_avx512_) {
+                    const int nrows = r1 - r0;
+                    const float* x_ptrs[8];
+                    float* out_ptrs[8];
+                    const size_t need = static_cast<size_t>(cnt) * static_cast<size_t>(nrows);
+                    if (panel_buf.size() < need) panel_buf.resize(need);
+                    for (int m = 0; m < cnt; ++m) {
+                        x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                        out_ptrs[m] = panel_buf.data() + static_cast<size_t>(m) * nrows;
+                    }
+                    nc_mxfp4_panel_avx512_impl(
+                        grp.w2_packed + static_cast<size_t>(r0) * w2_pstride, w2_pstride,
+                        grp.w2_scale  + static_cast<size_t>(r0) * w2_sstride, w2_sstride,
+                        x_ptrs, cnt, nrows, I, out_ptrs);
+                    for (int m = 0; m < cnt; ++m) {
+                        float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H + r0;
+                        const float* src = panel_buf.data() + static_cast<size_t>(m) * nrows;
+                        const float wt = grp.weight[m];
+                        for (int j = 0; j < nrows; ++j) dst[j] += src[j] * wt;
+                    }
+                } else
+#endif
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;

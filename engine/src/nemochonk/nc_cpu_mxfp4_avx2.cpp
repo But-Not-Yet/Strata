@@ -497,4 +497,79 @@ void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcep
     }
 }
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+namespace {
+
+// rational tanh approximation (Eigen generic_fast_tanh_float coefficients), clamp at +-7.9053
+inline __m256 tanh8_avx2(__m256 x) noexcept {
+    x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(7.90531110763549805f)), _mm256_set1_ps(-7.90531110763549805f));
+    const __m256 x2 = _mm256_mul_ps(x, x);
+    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(-2.76076847742355e-16f), _mm256_set1_ps(2.00018790482477e-13f));
+    p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(-8.60467152213735e-11f));
+    p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(5.12229709037114e-08f));
+    p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(1.48572235717979e-05f));
+    p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(6.37261928875436e-04f));
+    p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(4.89352455891786e-03f));
+    p = _mm256_mul_ps(p, x);
+    __m256 q = _mm256_fmadd_ps(x2, _mm256_set1_ps(1.19825839466702e-06f), _mm256_set1_ps(1.18534705686654e-04f));
+    q = _mm256_fmadd_ps(q, x2, _mm256_set1_ps(2.26843463243900e-03f));
+    q = _mm256_fmadd_ps(q, x2, _mm256_set1_ps(4.89352518554385e-03f));
+    const __m256 ax = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    const __m256 tiny = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0004f), _CMP_LT_OQ);
+    return _mm256_blendv_ps(_mm256_div_ps(p, q), x, tiny);
+}
+
+inline __m256 bf16_round_256(__m256 x) noexcept {
+    __m256i u = _mm256_castps_si256(x);
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    u = _mm256_add_epi32(u, _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb));
+    u = _mm256_and_si256(u, _mm256_set1_epi32((int)0xFFFF0000u));
+    return _mm256_castsi256_ps(u);
+}
+
+inline float clamped_relu2_scalar_avx2_fallback(float x, float clamp_scale) noexcept {
+    if (x <= 0.0f) return 0.0f;
+    uint32_t u;
+    float c = clamp_scale * std::tanh(x / clamp_scale);
+    std::memcpy(&u, &c, sizeof(u));
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    u &= 0xFFFF0000u;
+    std::memcpy(&c, &u, sizeof(c));
+    if (!(c > 0.0f)) return 0.0f;
+    c = c * c;
+    std::memcpy(&u, &c, sizeof(u));
+    lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    u &= 0xFFFF0000u;
+    std::memcpy(&c, &u, sizeof(c));
+    return c;
+}
+
+}  // namespace
+#endif
+
+void nc_clamped_relu2_avx2_impl(const float* src, float* dst, int n, float clamp_scale) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 inv = _mm256_set1_ps(1.0f / clamp_scale);
+    const __m256 cs = _mm256_set1_ps(clamp_scale);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(src + i);
+        __m256 r = _mm256_mul_ps(cs, tanh8_avx2(_mm256_mul_ps(x, inv)));
+        const __m256 pos = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
+        r = _mm256_and_ps(r, pos);
+        r = bf16_round_256(r);
+        const __m256 rpos = _mm256_cmp_ps(r, zero, _CMP_GT_OQ);
+        __m256 out = bf16_round_256(_mm256_mul_ps(r, r));
+        out = _mm256_and_ps(out, rpos);
+        _mm256_storeu_ps(dst + i, out);
+    }
+    for (; i < n; ++i) dst[i] = clamped_relu2_scalar_avx2_fallback(src[i], clamp_scale);
+#else
+    (void)src; (void)dst; (void)n; (void)clamp_scale;
+#endif
+}
+
 }  // namespace strata::nemochonk
