@@ -6,6 +6,7 @@
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "nc_prof.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2117,6 +2118,7 @@ struct NcEngine::Impl {
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
                                     g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                nc_prof_mark(NC_PROF_DSA_INDEXER, g.stream);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -2128,6 +2130,7 @@ struct NcEngine::Impl {
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
                          nc_tc_ok(g.sm_version));
+        nc_prof_mark(NC_PROF_ATTENTION, g.stream);
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2224,10 +2227,12 @@ struct NcEngine::Impl {
                               cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
                               rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
         }
+        nc_prof_mark(NC_PROF_GDP, g.stream);
 
         uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
                             T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
+        nc_prof_mark(NC_PROF_GDP, g.stream);
 
         nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
     }
@@ -2298,6 +2303,7 @@ struct NcEngine::Impl {
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
                            T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
+        nc_prof_mark(NC_PROF_MOE_ROUTER, g.stream);
         nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
         nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
@@ -2327,6 +2333,7 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, ffn_in, m.shared_w1, g.d_shared_inter, T, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
         uint8_t* sh_q8 = (T <= 6 && nc_qtype_is_kquant(m.shared_w2.qtype)) ? g.d_act_q8 : nullptr;
         nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)T * I, cfg.clamp_scale, g.stream, sh_q8, I);
+        nc_prof_mark(NC_PROF_MOE_SHARED, g.stream);
         nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2338,7 +2345,11 @@ struct NcEngine::Impl {
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
 
-        cudaEventSynchronize(g.ev_router);
+        {
+            NcProfHostTimer prof_router_wait(NC_PROF_CPU_WAIT);
+            cudaEventSynchronize(g.ev_router);
+            prof_router_wait.stop();
+        }
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -2545,8 +2556,9 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const bool hip_wmma_g = nc_hip_wmma_grouped_enabled() && mxfp4_tc_shape;
+            const size_t max_gpu_g  = hip_wmma_g ? 16 : ((T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
+            const size_t max_peer_g = hip_wmma_g ? 16 : ((T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2842,12 +2854,14 @@ struct NcEngine::Impl {
                     L, I, cfg.clamp_scale, g.stream,
                     (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
+            nc_prof_mark(NC_PROF_MOE_GPU_EXPERT, g.stream);
         }
 
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : (mxfp4_tc_shape ? 64u : 8u);
+            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u)
+                                              : (mxfp4_tc_shape ? (nc_hip_wmma_grouped_enabled() ? 16u : 64u) : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
@@ -2909,6 +2923,7 @@ struct NcEngine::Impl {
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
                 }
+                nc_prof_mark(NC_PROF_MOE_GPU_EXPERT, g.stream);
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
         }
@@ -2921,7 +2936,9 @@ struct NcEngine::Impl {
                 nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
                 nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream);
             } else {
+                NcProfHostTimer prof_peer_wait(NC_PROF_CPU_WAIT);
                 cudaEventSynchronize(peer.done_ev);
+                prof_peer_wait.stop();
                 cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out_ring[oslot], (size_t)n_lat * sizeof(float),
                                 cudaMemcpyHostToDevice, g.stream);
                 nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)n_lat, g.stream);
@@ -2933,14 +2950,18 @@ struct NcEngine::Impl {
         if (!plan.cpu_groups.empty()) {
             float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
             if (plan.cpu_async_started) {
+                NcProfHostTimer prof_cpu_wait(NC_PROF_CPU_WAIT);
                 cpu_pool->wait_groups_async();
+                prof_cpu_wait.stop();
                 plan.cpu_async_started = false;
             } else {
                 const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
                 const size_t lat_off = sd2h ? (single_d2h_ids_bytes(T, cfg.num_experts_per_tok) + single_d2h_wts_bytes(T, cfg.num_experts_per_tok)) : 0u;
                 const float* h_lat_sync = sd2h ? reinterpret_cast<const float*>(g.h_router_d2h + lat_off) : g.h_latent_in;
+                NcProfHostTimer prof_cpu_run(NC_PROF_CPU_WAIT);
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
+                prof_cpu_run.stop();
             }
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                             cudaMemcpyHostToDevice, g.stream);
@@ -3062,6 +3083,7 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    nc_prof_print_summary(true);
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
@@ -4510,8 +4532,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     }
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
+    nc_prof_set_active(true);
     int done = 0;
     while (done < T) {
+        nc_prof_chunk_begin();
         int chunk = std::min(T - done, opts_.max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
@@ -4530,6 +4554,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
         auto& g0 = impl_->gpus[0];
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
+        nc_prof_touch(g0.stream);
         NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
                                       (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
         {
@@ -4552,6 +4577,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 return false;
             }
         }
+        nc_prof_mark(NC_PROF_EMBED_WIDE, g0.stream);
 
         if (do_dump && done == 0) {
             std::filesystem::create_directories(opts_.dump_taps_dir);
@@ -4561,6 +4587,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         for (int gi = 0; gi < n_gpus; ++gi) {
             auto& g = impl_->gpus[(size_t)gi];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            nc_prof_touch(g.stream);
 
             if (gi > 0) {
                 auto& gprev = impl_->gpus[(size_t)(gi - 1)];
@@ -4596,6 +4623,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         nc_wide_read_rmsnorm(g.d_streams, bw.moe.d_shortcut_read_logit,
                                              bw.moe.shortcut_pre_norm, g.d_shortcut,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, sc_q8);
+                        nc_prof_mark(NC_PROF_WIDE_READ, g.stream);
                         impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
                     }
 
@@ -4603,6 +4631,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
                                          bw.attn_norm, g.d_normed,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
+                    nc_prof_mark(NC_PROF_WIDE_READ, g.stream);
                     if (spec.mixer == MixerKind::GDP) {
                         impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
                                              cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8);
@@ -4614,24 +4643,29 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    nc_prof_mark(NC_PROF_WIDE_WRITE, g.stream);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
                         nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                              bw.ffn_norm, g.d_ffn_in,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                        nc_prof_mark(NC_PROF_WIDE_READ, g.stream);
                         nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
                         uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
                         nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
+                        nc_prof_mark(NC_PROF_DENSE_FFN, g.stream);
                         nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
                         nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        nc_prof_mark(NC_PROF_WIDE_WRITE, g.stream);
                     } else if (spec.ffn == FfnKind::MOE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
                         nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                              bw.ffn_norm, g.d_ffn_in,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                        nc_prof_mark(NC_PROF_WIDE_READ, g.stream);
                         impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
                     }
                 };
@@ -4654,6 +4688,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    nc_prof_mark(NC_PROF_WIDE_WRITE, g.stream);
                 }
 
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {
@@ -4673,6 +4708,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit,
                              gl.d_final_norm_w, gl.d_final_h,
                              chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);
+        nc_prof_mark(NC_PROF_WIDE_READ, gl.stream);
 
         // If MTP is loaded, populate MTP KV cache for (token[done], prev_last_h) whenever continuing
         // an existing sequence (had_prev || done > 0), then batch-populate the remaining chunk - 1 pairs.
@@ -4708,6 +4744,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
             if (need_full_logits || out_greedy_id != nullptr) {
                 nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, (chunk == 1) ? head_q8 : nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_prof_mark(NC_PROF_HEAD, gl.stream);
             }
 
             if (need_full_logits && out_last_logits) {
@@ -4732,7 +4769,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
         }
+        nc_prof_chunk_end();
     }
+    nc_prof_set_active(false);
+    nc_prof_note_forward();
     return true;
 }
 
