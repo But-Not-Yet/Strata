@@ -9,6 +9,7 @@
 // above 8 are split into 8-token panels).
 #include "nc_cpu_mxfp4.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -24,11 +25,20 @@ namespace strata::nemochonk {
 
 namespace {
 
+struct E8M0Table {
+    alignas(64) float v[256];
+};
+
+constexpr E8M0Table make_e8m0_table() noexcept {
+    E8M0Table t{};
+    for (uint32_t i = 1; i < 256; ++i) t.v[i] = std::bit_cast<float>(i << 23);
+    t.v[0] = 0.0f;
+    return t;
+}
+constexpr E8M0Table g_e8m0_table = make_e8m0_table();
+
 inline __m512 e8m0_scale_512(uint8_t e) noexcept {
-    const uint32_t bits = static_cast<uint32_t>(e) << 23;
-    float f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return _mm512_set1_ps(f);
+    return _mm512_set1_ps(g_e8m0_table.v[e]);
 }
 
 inline __m512 mx_lut_512() noexcept {
@@ -190,6 +200,107 @@ void panel_rows_mx(const uint8_t* packed_base, size_t packed_stride,
     }
 }
 
+// Pre-deinterleaved panel rows_mx: identical arithmetic to panel_rows_mx, but the activation rows already hold the
+// even/odd layout, so no per-call de-interleave is needed. FAST selects the opt-in 2-FMA accumulation order: the
+// 16-entry E2M1 LUT is pre-scaled by the block's UE8M0 scale (an exact power of two, so scale*weight is exact),
+// and acc = fma(wh', xo, fma(wl', xe, acc)). This changes only the summation association vs the bit-exact order.
+template <int M, bool FAST>
+void panel_rows_mx_predeint(const uint8_t* packed_base, size_t packed_stride,
+                            const uint8_t* scale_base, size_t scale_stride,
+                            const float* const* xps, int nrows, int K, float* const* out_ptrs) noexcept {
+    const __m512 lut = mx_lut_512();
+    const int nb = K >> 5;
+    int r = 0;
+    for (; r + 1 < nrows; r += 2) {
+        const uint8_t* w0 = packed_base + static_cast<size_t>(r) * packed_stride;
+        const uint8_t* w1 = w0 + packed_stride;
+        const uint8_t* s0 = scale_base + static_cast<size_t>(r) * scale_stride;
+        const uint8_t* s1 = s0 + scale_stride;
+        __m512 acc0[M], acc1[M];
+        for (int m = 0; m < M; ++m) {
+            acc0[m] = _mm512_setzero_ps();
+            acc1[m] = _mm512_setzero_ps();
+        }
+        for (int b = 0; b < nb; ++b) {
+            const __m512i v0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + 16 * b)));
+            const __m512i v1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + 16 * b)));
+            const __m512 vs0 = e8m0_scale_512(s0[b]);
+            const __m512 vs1 = e8m0_scale_512(s1[b]);
+            const __m512 sl0 = FAST ? _mm512_mul_ps(lut, vs0) : lut;
+            const __m512 sl1 = FAST ? _mm512_mul_ps(lut, vs1) : lut;
+            const __m512 wl0 = _mm512_permutexvar_ps(v0, sl0);
+            const __m512 wh0 = _mm512_permutexvar_ps(_mm512_srli_epi32(v0, 4), sl0);
+            const __m512 wl1 = _mm512_permutexvar_ps(v1, sl1);
+            const __m512 wh1 = _mm512_permutexvar_ps(_mm512_srli_epi32(v1, 4), sl1);
+            const int off = 32 * b;
+            for (int m = 0; m < M; ++m) {
+                const __m512 xe = _mm512_loadu_ps(xps[m] + off);
+                const __m512 xo = _mm512_loadu_ps(xps[m] + off + 16);
+                if constexpr (FAST) {
+                    acc0[m] = _mm512_fmadd_ps(wh0, xo, _mm512_fmadd_ps(wl0, xe, acc0[m]));
+                    acc1[m] = _mm512_fmadd_ps(wh1, xo, _mm512_fmadd_ps(wl1, xe, acc1[m]));
+                } else {
+                    const __m512 blk0 = _mm512_fmadd_ps(wh0, xo, _mm512_mul_ps(wl0, xe));
+                    acc0[m] = _mm512_fmadd_ps(blk0, vs0, acc0[m]);
+                    const __m512 blk1 = _mm512_fmadd_ps(wh1, xo, _mm512_mul_ps(wl1, xe));
+                    acc1[m] = _mm512_fmadd_ps(blk1, vs1, acc1[m]);
+                }
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            out_ptrs[m][r]     = _mm512_reduce_add_ps(acc0[m]);
+            out_ptrs[m][r + 1] = _mm512_reduce_add_ps(acc1[m]);
+        }
+    }
+    if (r < nrows) {
+        const uint8_t* w = packed_base + static_cast<size_t>(r) * packed_stride;
+        const uint8_t* sc = scale_base + static_cast<size_t>(r) * scale_stride;
+        __m512 acc[M];
+        for (int m = 0; m < M; ++m) acc[m] = _mm512_setzero_ps();
+        for (int b = 0; b < nb; ++b) {
+            const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 16 * b)));
+            const __m512 vs = e8m0_scale_512(sc[b]);
+            const __m512 sl = FAST ? _mm512_mul_ps(lut, vs) : lut;
+            const __m512 wl = _mm512_permutexvar_ps(v, sl);
+            const __m512 wh = _mm512_permutexvar_ps(_mm512_srli_epi32(v, 4), sl);
+            const int off = 32 * b;
+            for (int m = 0; m < M; ++m) {
+                const __m512 xe = _mm512_loadu_ps(xps[m] + off);
+                const __m512 xo = _mm512_loadu_ps(xps[m] + off + 16);
+                if constexpr (FAST) {
+                    acc[m] = _mm512_fmadd_ps(wh, xo, _mm512_fmadd_ps(wl, xe, acc[m]));
+                } else {
+                    const __m512 blk = _mm512_fmadd_ps(wh, xo, _mm512_mul_ps(wl, xe));
+                    acc[m] = _mm512_fmadd_ps(blk, vs, acc[m]);
+                }
+            }
+        }
+        for (int m = 0; m < M; ++m) out_ptrs[m][r] = _mm512_reduce_add_ps(acc[m]);
+    }
+}
+
+// Pre-scaled weights are exact for every UE8M0 byte 1..252; 0 (zero scale) and 253..255 (would overflow float)
+// take the bit-exact path instead.
+bool scales_safe_for_fast(const uint8_t* scale_base, size_t scale_stride, int nrows, int nb) noexcept {
+    const __m512i lo = _mm512_set1_epi8(1);
+    const __m512i hi = _mm512_set1_epi8(static_cast<char>(252));
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* s = scale_base + static_cast<size_t>(r) * scale_stride;
+        int b = 0;
+        for (; b + 64 <= nb; b += 64) {
+            const __m512i v = _mm512_loadu_si512(s + b);
+            const __mmask64 ok = _mm512_cmp_epu8_mask(v, lo, _MM_CMPINT_GE) &
+                                 _mm512_cmp_epu8_mask(v, hi, _MM_CMPINT_LE);
+            if (ok != ~static_cast<__mmask64>(0)) return false;
+        }
+        for (; b < nb; ++b) {
+            const uint8_t e = s[b];
+            if (e == 0 || e >= 253) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 float nc_mxfp4_dot_f32_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
@@ -257,6 +368,80 @@ void nc_mxfp4_panel_avx512_impl(const uint8_t* packed_base, size_t packed_stride
         case 6: panel_rows_mx<6>(packed_base, packed_stride, scale_base, scale_stride, xps, nrows, K, out_ptrs); break;
         case 7: panel_rows_mx<7>(packed_base, packed_stride, scale_base, scale_stride, xps, nrows, K, out_ptrs); break;
         default: panel_rows_mx<8>(packed_base, packed_stride, scale_base, scale_stride, xps, nrows, K, out_ptrs); break;
+    }
+}
+
+void nc_mxfp4_panel_avx512_predeint_impl(const uint8_t* packed_base, size_t packed_stride,
+                                         const uint8_t* scale_base, size_t scale_stride,
+                                         const float* const* x_ptrs, int cnt, int nrows, int K,
+                                         float* const* out_ptrs, bool fast) noexcept {
+    if (nrows <= 0 || cnt <= 0) return;
+    // Measurements: for short K (768) the 2-FMA order only pays off from 5 tokens up; for K=4096 from 2 tokens.
+    const bool use_fast = fast && cnt >= 2 && (K >= 1024 || cnt >= 5) &&
+                          scales_safe_for_fast(scale_base, scale_stride, nrows, K >> 5);
+    for (int m0 = 0; m0 < cnt; m0 += 8) {
+        const int mc = (cnt - m0 < 8) ? (cnt - m0) : 8;
+        const float* const* xp = x_ptrs + m0;
+        float* outs[8];
+        for (int m = 0; m < mc; ++m) outs[m] = out_ptrs[m0 + m];
+        if (use_fast) {
+            switch (mc) {
+                case 1: panel_rows_mx_predeint<1, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 2: panel_rows_mx_predeint<2, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 3: panel_rows_mx_predeint<3, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 4: panel_rows_mx_predeint<4, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 5: panel_rows_mx_predeint<5, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 6: panel_rows_mx_predeint<6, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 7: panel_rows_mx_predeint<7, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                default: panel_rows_mx_predeint<8, true>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+            }
+        } else {
+            switch (mc) {
+                case 1: panel_rows_mx_predeint<1, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 2: panel_rows_mx_predeint<2, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 3: panel_rows_mx_predeint<3, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 4: panel_rows_mx_predeint<4, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 5: panel_rows_mx_predeint<5, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 6: panel_rows_mx_predeint<6, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                case 7: panel_rows_mx_predeint<7, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+                default: panel_rows_mx_predeint<8, false>(packed_base, packed_stride, scale_base, scale_stride, xp, nrows, K, outs); break;
+            }
+        }
+    }
+}
+
+void nc_mxfp4_deinterleave_rows_avx512_impl(const float* src, size_t src_stride,
+                                            float* dst, int rows, int K) noexcept {
+    const int nb = K >> 5;
+    const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    for (int r = 0; r < rows; ++r) {
+        const float* x = src + static_cast<size_t>(r) * src_stride;
+        float* xp = dst + static_cast<size_t>(r) * static_cast<size_t>(K);
+        for (int b = 0; b < nb; ++b) {
+            const __m512 a = _mm512_loadu_ps(x + 32 * b);
+            const __m512 c = _mm512_loadu_ps(x + 32 * b + 16);
+            _mm512_storeu_ps(xp + 32 * b, _mm512_permutex2var_ps(a, ie, c));
+            _mm512_storeu_ps(xp + 32 * b + 16, _mm512_permutex2var_ps(a, io, c));
+        }
+    }
+}
+
+void nc_mxfp4_deinterleave_cols_inplace_avx512_impl(float* base, size_t row_stride,
+                                                    int rows, int cols) noexcept {
+    const int nb = cols >> 5;
+    if (nb <= 0) return;
+    const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    for (int r = 0; r < rows; ++r) {
+        float* p = base + static_cast<size_t>(r) * row_stride;
+        for (int b = 0; b < nb; ++b) {
+            float* q = p + 32 * b;
+            const __m512 a = _mm512_loadu_ps(q);
+            const __m512 c = _mm512_loadu_ps(q + 16);
+            _mm512_storeu_ps(q, _mm512_permutex2var_ps(a, ie, c));
+            _mm512_storeu_ps(q + 16, _mm512_permutex2var_ps(a, io, c));
+        }
     }
 }
 
