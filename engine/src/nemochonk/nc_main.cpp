@@ -153,6 +153,8 @@ void print_usage() {
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
+        "  --park-live 0|1        --serve: keep one whole-session in-memory snapshot (DSA KV + GDP + MTP) and\n"
+        "                         swap it back when a later GEN continues a parked session (default 0)\n"
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
@@ -546,6 +548,29 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             } else {
+                if (opts.park_live) {
+                    const int plen = (int)ids.size();
+                    const bool cont_active = eng.prompt_continues_active_session(ids.data(), plen);
+                    if (!cont_active) {
+                        std::string perr;
+                        if (eng.prompt_continues_parked_session(ids.data(), plen)) {
+                            // Park-on-displacement: save current active into the slot first (target held aside),
+                            // then restore the parked target. Any failure is fail-open (keep existing behavior).
+                            if (eng.swap_to_parked_session(perr)) {
+                                std::fprintf(stderr, "[nc] park-live: restored parked session at %d tokens\n", eng.cur_pos());
+                            } else {
+                                std::fprintf(stderr, "[nc] park-live: swap skipped (%s); keeping current state\n", perr.c_str());
+                            }
+                        } else if (eng.cur_pos() > 0) {
+                            if (eng.capture_live_session(perr)) {
+                                std::fprintf(stderr, "[nc] park-live: parked active session at %d tokens\n", eng.parked_pos());
+                            } else {
+                                std::fprintf(stderr, "[nc] park-live: park skipped (%s); continuing without snapshot\n", perr.c_str());
+                            }
+                        }
+                        std::fflush(stderr);
+                    }
+                }
                 reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
                 if (reused < 0) {
                     std::printf("ERR %s\n", err.c_str());
@@ -756,6 +781,10 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--park-live") {
+            const std::string v = nx();
+            opts.park_live = (v == "1" || v == "on" || v == "true");
+        }
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
