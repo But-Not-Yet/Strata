@@ -8,6 +8,7 @@
 #pragma once
 
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/session_kv_source.hpp"
 
 #include <array>
 #include <cstddef>
@@ -173,17 +174,6 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
                         SessionStatus* status = nullptr);
 
-// One K/V layer read straight from where it lives (device or pinned host pool) into the file's staging buffer,
-// without a full host copy first.  `read(part, offset, dst, n)` copies bytes [offset, offset+n) of part
-// 0..4 = k, v, k_scale, v_scale, pooled; after a failed read `error()` (optional) says why.  The file bytes are
-// identical to writing a captured ConversationKv.
-struct SessionKvSource {
-    int format = 0;
-    int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
-    std::array<size_t, 5> sizes{};
-    std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
-    std::function<std::string()> error;
-};
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
@@ -249,5 +239,24 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).
 std::string session_free_space_dir(const std::string& path, bool windows_rules);
+
+// Spill-to-session-file, phase one (conversation cache): a restart clears the spill directory of the previous run —
+// only regular files whose name starts with `prefix` are removed, subfolders and foreign files are left alone.  An
+// absent directory removes nothing and is not an error.  Returns how many files were removed; on a filesystem error
+// the count so far, with `error` set (the engine logs and continues).
+size_t conversation_spill_clear_dir(const std::string& dir, const char* prefix, std::string& error);
+
+// The restart-survival patch (conversation cache persistence): clear everything the phase-one clear would,
+// EXCEPT the files whose name is in `keep` (file names, not paths; a non-empty `keep` is the persisted
+// manifest's list).  The .tmp orphans go either way; an empty `keep` is exactly the phase-one clear.
+size_t conversation_spill_clear_dir_except(const std::string& dir, const char* prefix,
+                                           const std::vector<std::string>& keep, std::string& error);
+
+// The conversation caches' manifest persistence: write/read a small blob beside the parked files (written to
+// a temporary and renamed over, like a session file's publish; the temporary name keeps the phase-one clear
+// out of it).  read: false with `error` when the file is missing or unreadable — the caller treats that as
+// "no manifest" and clears the directory as before (fail-open).
+bool conversation_manifest_write(const std::string& path, const std::vector<uint8_t>& blob, std::string& error);
+bool conversation_manifest_read(const std::string& path, std::vector<uint8_t>& blob, std::string& error);
 
 } // namespace strata::core
