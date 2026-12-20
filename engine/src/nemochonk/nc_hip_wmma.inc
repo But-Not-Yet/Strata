@@ -379,3 +379,126 @@ k_dsa_indexer_scores_hip_wmma(const __nv_bfloat16* __restrict__ q_idx,
     (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
 #endif
 }
+
+// ----------------------------------------------------------------------------
+// DSA Lightning Indexer prefill scorer v2 (opt-in, NC_HIP_DSA_WMMA_V2=1):
+// One CTA owns a 32-query-token tile (grid.y) and a strided slice of the 32-key tiles (grid.x = splits).
+// The 32x128 f16 Q tile for all indexer heads stays resident in SMEM for the whole key loop, so Q is
+// loaded from global and converted to f16 once per CTA instead of once per key tile.
+// 128 threads = 4 warps; each warp computes one 16x16 quadrant (16 query rows x 16 keys) with the same
+// ncww_load_frag/ncww_wmma helpers as v1. Per-lane weighted head sums stay in registers across heads.
+// SMEM = idx_heads*32*128*2 (s_Q) + 32*128*2 (s_K) + 32*8*4 (s_W) = 41984 B at idx_heads=4.
+// Callers gate idx_heads <= 4 so the dynamic SMEM stays below the 48 KiB default workgroup limit.
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 2)
+k_dsa_indexer_scores_hip_wmma_v2(const __nv_bfloat16* __restrict__ q_idx,
+                                 const __nv_bfloat16* __restrict__ w_idx,
+                                 const __nv_bfloat16* __restrict__ idx_k_cache,
+                                 float* __restrict__ scores,
+                                 int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if defined(NC_HIP_WMMA_DEV)
+    constexpr int MT = 32;
+    constexpr int JT = 32;
+    constexpr int DIM = 128;
+    const int t0 = blockIdx.y * MT;
+    const int tc = min(MT, T - t0);
+    if (tc <= 0) return;
+    const int q_last = pos_start + t0 + tc - 1;
+    const int n_kt = q_last / JT + 1;  // 32-key tiles intersecting this query tile's causal range
+    if ((int)blockIdx.x >= n_kt) return;
+
+    const int tid = threadIdx.x;        // 0..127
+    const int wid = tid >> 5;           // 0..3
+    const int lane = tid & 31;
+    const int n = lane & 15;
+    const int hh = lane >> 4;
+    const int q_base = (wid & 1) * 16;  // warps 0/2 -> query rows 0..15, warps 1/3 -> 16..31
+    const int k_base = (wid >> 1) * 16; // warps 0/1 -> keys 0..15, warps 2/3 -> 16..31
+    const int max_kv = pos_start + T;
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    _Float16* s_Q = reinterpret_cast<_Float16*>(smem_raw);             // [idx_heads][MT][DIM]
+    _Float16* s_K = s_Q + (size_t)idx_heads * MT * DIM;                // [JT][DIM]
+    float* s_W = reinterpret_cast<float*>(s_K + (size_t)JT * DIM);     // [MT][8]
+
+    // Load and convert Q for all heads once; zero rows beyond tc.
+    const int n_qvec = idx_heads * MT * 16;
+    for (int idx = tid; idx < n_qvec; idx += 128) {
+        const int h = idx / (MT * 16);
+        const int rem = idx - h * (MT * 16);
+        const int qr = rem >> 4;
+        const int v = rem & 15;
+        uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+        if (qr < tc) {
+            qv = __ldg(reinterpret_cast<const uint4*>(
+                q_idx + ((int64_t)(t0 + qr) * idx_heads + h) * DIM) + v);
+        }
+        *reinterpret_cast<ncww_h8*>(s_Q + ((size_t)h * MT + qr) * DIM + v * 8) = ncww_bf16x8_to_h8(qv);
+    }
+    if (tid < MT) {
+        for (int h = 0; h < idx_heads; ++h) {
+            s_W[tid * 8 + h] = (tid < tc)
+                ? (nc_bf16_to_f32_dev(w_idx[(int64_t)(t0 + tid) * idx_heads + h]) * w_scale)
+                : 0.0f;
+        }
+    }
+
+    for (int kt = (int)blockIdx.x; kt < n_kt; kt += (int)gridDim.x) {
+        const int j0 = kt * JT;
+        const int jc = min(JT, max_kv - j0);
+        // 32 rows * 16 uint4 = 512 chunks = 4 per thread; issue all four global loads before converting.
+        uint4 kv[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = tid + u * 128;
+            const int jr = idx >> 4;
+            kv[u] = make_uint4(0u, 0u, 0u, 0u);
+            if (jr < jc) {
+                kv[u] = __ldg(reinterpret_cast<const uint4*>(
+                    idx_k_cache + (int64_t)(j0 + jr) * DIM) + (idx & 15));
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = tid + u * 128;
+            const int jr = idx >> 4;
+            const int kc = (idx & 15) << 3;
+            *reinterpret_cast<ncww_h8*>(s_K + jr * DIM + kc) = ncww_bf16x8_to_h8(kv[u]);
+        }
+        __syncthreads();  // also publishes s_Q / s_W on the first iteration
+
+        float total[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int h = 0; h < idx_heads; ++h) {
+            ncww_f8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const _Float16* qh = s_Q + (size_t)h * MT * DIM;
+            #pragma unroll
+            for (int k0 = 0; k0 < DIM; k0 += 16) {
+                const ncww_frag a = ncww_load_frag(qh, DIM, q_base + n, k0, hh);
+                const ncww_frag b = ncww_load_frag(s_K, DIM, k_base + n, k0, hh);
+                acc = ncww_wmma(a, b, acc);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qrow = q_base + ncww_tok(i, hh);
+                if (qrow < tc) {
+                    const float wf = s_W[qrow * 8 + h];
+                    total[i] = fmaf(wf, fmaxf(0.0f, acc[i]), total[i]);
+                }
+            }
+        }
+
+        const int jcol = j0 + k_base + n;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qrow = q_base + ncww_tok(i, hh);
+            if (qrow < tc && jcol <= (pos_start + t0 + qrow)) {
+                scores[(int64_t)(t0 + qrow) * score_stride + jcol] = total[i];
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
+    (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
+#endif
+}

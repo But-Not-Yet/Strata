@@ -120,6 +120,31 @@ bool nc_hip_dsa_wmma_enabled() {
 }
 
 #if defined(STRATA_USE_HIP)
+// Opt-in DSA indexer scorer v2 (NC_HIP_DSA_WMMA_V2=1): Q tile resident in SMEM across key tiles.
+// Default off; k_dsa_indexer_scores_hip_wmma (v1) stays the default/fallback.
+static bool nc_hip_dsa_wmma_v2_enabled() {
+    static int requested_cache = -1;
+    if (requested_cache < 0) {
+        requested_cache = nc_env_truthy(std::getenv("NC_HIP_DSA_WMMA_V2")) ? 1 : 0;
+        if (requested_cache) {
+            std::fprintf(stderr, "[nc] HIP f16 WMMA DSA indexer v2 (Q resident in SMEM across key tiles) enabled\n");
+        }
+    }
+    return requested_cache != 0;
+}
+
+static int nc_hip_cu_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    static int cache[16] = {};
+    if (dev >= 0 && dev < 16 && cache[dev] > 0) return cache[dev];
+    cudaDeviceProp p{};
+    int cu = 0;
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) cu = p.multiProcessorCount;
+    if (dev >= 0 && dev < 16 && cu > 0) cache[dev] = cu;
+    return cu;
+}
+
 // Opt-in HIP MQA attention v2 (NC_MQA_ATTN_V2=1). Default off: the original k_mqa_attn_mqa16 stays the default/fallback.
 static bool nc_mqa_attn_v2_enabled() {
     static int requested_cache = -1;
@@ -3153,9 +3178,27 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
 #if defined(STRATA_USE_HIP)
     (void)use_tc;
     if (nc_hip_dsa_wmma_enabled() && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
-        dim3 grid_hip((max_kv + 31) / 32, (T + 31) / 32);
-        k_dsa_indexer_scores_hip_wmma<<<grid_hip, 64, 0, stream>>>(
-            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        if (nc_hip_dsa_wmma_v2_enabled() && idx_heads <= 4) {
+            // One CTA per query tile per key-split; v2 keeps the Q tile in SMEM across its key tiles.
+            // SMEM = idx_heads*8192 + 8192 + 1024 B (41 KiB at idx_heads=4, under the 48 KiB default).
+            const int n_kt = (max_kv + 31) / 32;
+            const int q_tiles = (T + 31) / 32;
+            const int cu = nc_hip_cu_count();
+            int target_splits = (cu > 0) ? ((cu + q_tiles - 1) / q_tiles) : 128;
+            if (target_splits < 1) target_splits = 1;
+            int splits = std::min(n_kt, target_splits);
+            if (splits < 1) splits = 1;
+            const size_t smem_bytes = (size_t)idx_heads * 32 * 128 * sizeof(_Float16)
+                                    + (size_t)32 * 128 * sizeof(_Float16)
+                                    + (size_t)32 * 8 * sizeof(float);
+            dim3 grid_v2((unsigned)splits, (unsigned)q_tiles);
+            k_dsa_indexer_scores_hip_wmma_v2<<<grid_v2, 128, smem_bytes, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        } else {
+            dim3 grid_hip((max_kv + 31) / 32, (T + 31) / 32);
+            k_dsa_indexer_scores_hip_wmma<<<grid_hip, 64, 0, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        }
     } else {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
