@@ -1965,6 +1965,222 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
 }
 
 // ============================================================================
+// 4b. NC_GDP_OPT: opt-in GDP precompute + precomp-consuming recurrence
+// ============================================================================
+// The baseline k_gdp_recurrence_warp128x8 recomputes the k/q normalizations, beta sigmoid and
+// decay softplus+exp in every (dv-block, warp): 32 times per (t,h) for dv=64 (8 y-blocks x 4 warps).
+// The precompute kernel does that once per (t,h) into f32 scratch; the recurrence kernel below then
+// only does s*decay, s.k_hat, rank-1 update and s.q_hat. Every expression and f32 op order is copied
+// verbatim from the baseline kernel so the precomputed f32 values match the baseline's in-register values.
+__device__ __forceinline__ NcGdpOptOffsets d_gdp_opt_offsets(int T, int H, int n_hh) {
+    const size_t nq = (size_t)T * (size_t)H * 128u;
+    const size_t nk = (size_t)T * (size_t)H * (size_t)n_hh * 128u;
+    const size_t nd = (size_t)T * (size_t)H;
+    const size_t nb = (size_t)T * (size_t)H * (size_t)n_hh;
+    NcGdpOptOffsets o;
+    o.q = 0;
+    o.k = (nq + 3u) & ~(size_t)3u;
+    o.decay = (o.k + nk + 3u) & ~(size_t)3u;
+    o.beta = (o.decay + nd + 3u) & ~(size_t)3u;
+    o.total = (o.beta + nb + 3u) & ~(size_t)3u;
+    return o;
+}
+
+// One warp per (t,h); 8 warps (256 threads) per block.
+__global__ void k_gdp_precompute(
+    const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
+    const __nv_bfloat16* __restrict__ k,          // [T, H, n_hh, 128] or [T, n_hh, H, 128]
+    const __nv_bfloat16* __restrict__ decay_raw,  // [T, H]
+    const __nv_bfloat16* __restrict__ beta_raw,   // [T, H, n_hh] or [T, n_hh, H]
+    const float* __restrict__ A_log,              // [H]
+    const float* __restrict__ dt_bias,            // [H]
+    float* __restrict__ scratch,
+    int T, int H, int n_hh, float decay_lower_bound,
+    bool neg_exp_a_prebaked, bool hh_outer) {
+    ncpdl::wait();
+    const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int total = T * H;
+    if (gw >= total) return;
+    const int t = gw / H;
+    const int h = gw - t * H;
+    const int lane = threadIdx.x & 31;
+    const NcGdpOptOffsets off = d_gdp_opt_offsets(T, H, n_hh);
+    float* q_hat = scratch + off.q;
+    float* k_hat = scratch + off.k;
+    float* decay_f = scratch + off.decay;
+    float* beta_f = scratch + off.beta;
+
+    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
+    const float bias_h    = dt_bias[h];
+    const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
+    const float df = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
+    if (lane == 0) decay_f[(int64_t)t * H + h] = df;
+
+    for (int hh = 0; hh < n_hh; ++hh) {
+        const int64_t kh_idx = hh_outer
+            ? (((int64_t)t * n_hh + hh) * H + h)
+            : ((((int64_t)t * H + h) * n_hh) + hh);
+        const uint2 kb = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
+        const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+        const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+        const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+        const float kinv = rsqrtf(ksq + 1e-6f);
+        reinterpret_cast<float4*>(k_hat + kh_idx * 128)[lane] =
+            make_float4(k01.x * kinv, k01.y * kinv, k23.x * kinv, k23.y * kinv);
+        if (lane == 0) beta_f[kh_idx] = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
+    }
+
+    const uint2 qb = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
+    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+    const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
+    const float q_scale = rsqrtf(128.0f);
+    const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
+    reinterpret_cast<float4*>(q_hat + ((int64_t)t * H + h) * 128)[lane] =
+        make_float4(q01.x * qinv, q01.y * qinv, q23.x * qinv, q23.y * qinv);
+}
+
+// Variant 1: 2 dv rows per warp, same 128-thread / 192-block grid as k_gdp_recurrence_warp128x8.
+__global__ void k_gdp_recurrence_precomp_warp128x8(
+    const float* __restrict__ scratch,
+    const __nv_bfloat16* __restrict__ v,          // [T, H, n_hh, dv] or [T, n_hh, H, dv]
+    float* __restrict__ ssm_state,                // [H, dv, 128]
+    __nv_bfloat16* __restrict__ out,              // [T, H, dv]
+    int T, int H, int dv, int n_hh,
+    float* __restrict__ ssm_hist, bool hh_outer) {
+    const int h    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5;
+    ncpdl::trigger();
+    ncpdl::wait();
+    const int lane = threadIdx.x & 31;
+    const int dv0  = blockIdx.y * 8 + wid * 2;
+    const NcGdpOptOffsets off = d_gdp_opt_offsets(T, H, n_hh);
+    const float* q_hat = scratch + off.q;
+    const float* k_hat = scratch + off.k;
+    const float* decay_f = scratch + off.decay;
+    const float* beta_f = scratch + off.beta;
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
+    float4 s0 = head_state4[(int64_t)dv0 * 32 + lane];
+    float4 s1 = head_state4[(int64_t)(dv0 + 1) * 32 + lane];
+
+    for (int t = 0; t < T; ++t) {
+        const float df = decay_f[(int64_t)t * H + h];
+        s0.x *= df; s0.y *= df; s0.z *= df; s0.w *= df;
+        s1.x *= df; s1.y *= df; s1.z *= df; s1.w *= df;
+
+        for (int hh = 0; hh < n_hh; ++hh) {
+            const int64_t kh_idx = hh_outer
+                ? (((int64_t)t * n_hh + hh) * H + h)
+                : ((((int64_t)t * H + h) * n_hh) + hh);
+            const float4 kh = reinterpret_cast<const float4*>(k_hat + kh_idx * 128)[lane];
+            const float kv0 = warp_reduce_sum(s0.x * kh.x + s0.y * kh.y + s0.z * kh.z + s0.w * kh.w);
+            const float kv1 = warp_reduce_sum(s1.x * kh.x + s1.y * kh.y + s1.z * kh.z + s1.w * kh.w);
+            const float bf = beta_f[kh_idx];
+            const float2 vf = nc_bf162_to_f32x2_dev(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0));
+            const float d0 = (vf.x - kv0) * bf;
+            const float d1 = (vf.y - kv1) * bf;
+
+            s0.x = fmaf(d0, kh.x, s0.x); s0.y = fmaf(d0, kh.y, s0.y); s0.z = fmaf(d0, kh.z, s0.z); s0.w = fmaf(d0, kh.w, s0.w);
+            s1.x = fmaf(d1, kh.x, s1.x); s1.y = fmaf(d1, kh.y, s1.y); s1.z = fmaf(d1, kh.z, s1.z); s1.w = fmaf(d1, kh.w, s1.w);
+        }
+
+        const float4 qh = reinterpret_cast<const float4*>(q_hat + ((int64_t)t * H + h) * 128)[lane];
+        const float o0 = warp_reduce_sum(s0.x * qh.x + s0.y * qh.y + s0.z * qh.z + s0.w * qh.w);
+        const float o1 = warp_reduce_sum(s1.x * qh.x + s1.y * qh.y + s1.z * qh.z + s1.w * qh.w);
+        if (lane == 0) {
+            *reinterpret_cast<uint32_t*>(out + ((int64_t)t * H + h) * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
+        }
+        if (ssm_hist != nullptr) {
+            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
+            hist4[(int64_t)dv0 * 32 + lane] = s0;
+            hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+        }
+    }
+
+    head_state4[(int64_t)dv0 * 32 + lane] = s0;
+    head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+}
+
+// Variant 2: 1 dv row per warp, 8 warps (256 threads) per block, same (H, dv/8) grid => 2x warps.
+__global__ void k_gdp_recurrence_precomp_warp128x4(
+    const float* __restrict__ scratch,
+    const __nv_bfloat16* __restrict__ v,
+    float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
+    int T, int H, int dv, int n_hh,
+    float* __restrict__ ssm_hist, bool hh_outer) {
+    const int h    = blockIdx.x;
+    const int wid  = threadIdx.x >> 5;   // 0..7: 8 warps/block x 1 dv row = 8 dv rows/block
+    ncpdl::trigger();
+    ncpdl::wait();
+    const int lane = threadIdx.x & 31;
+    const int dv0  = blockIdx.y * 8 + wid;
+    const NcGdpOptOffsets off = d_gdp_opt_offsets(T, H, n_hh);
+    const float* q_hat = scratch + off.q;
+    const float* k_hat = scratch + off.k;
+    const float* decay_f = scratch + off.decay;
+    const float* beta_f = scratch + off.beta;
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
+    float4 s = head_state4[(int64_t)dv0 * 32 + lane];
+
+    for (int t = 0; t < T; ++t) {
+        const float df = decay_f[(int64_t)t * H + h];
+        s.x *= df; s.y *= df; s.z *= df; s.w *= df;
+
+        for (int hh = 0; hh < n_hh; ++hh) {
+            const int64_t kh_idx = hh_outer
+                ? (((int64_t)t * n_hh + hh) * H + h)
+                : ((((int64_t)t * H + h) * n_hh) + hh);
+            const float4 kh = reinterpret_cast<const float4*>(k_hat + kh_idx * 128)[lane];
+            const float kv = warp_reduce_sum(s.x * kh.x + s.y * kh.y + s.z * kh.z + s.w * kh.w);
+            const float bf = beta_f[kh_idx];
+            const float vv = nc_bf16_to_f32_dev(v[kh_idx * dv + dv0]);
+            const float d = (vv - kv) * bf;
+            s.x = fmaf(d, kh.x, s.x); s.y = fmaf(d, kh.y, s.y); s.z = fmaf(d, kh.z, s.z); s.w = fmaf(d, kh.w, s.w);
+        }
+
+        const float4 qh = reinterpret_cast<const float4*>(q_hat + ((int64_t)t * H + h) * 128)[lane];
+        const float o = warp_reduce_sum(s.x * qh.x + s.y * qh.y + s.z * qh.z + s.w * qh.w);
+        if (lane == 0) {
+            out[((int64_t)t * H + h) * dv + dv0] = nc_f32_to_bf16_dev(o);
+        }
+        if (ssm_hist != nullptr) {
+            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
+            hist4[(int64_t)dv0 * 32 + lane] = s;
+        }
+    }
+
+    head_state4[(int64_t)dv0 * 32 + lane] = s;
+}
+
+void nc_gdp_precompute(const __nv_bfloat16* q, const __nv_bfloat16* k,
+                       const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                       const float* A_log, const float* dt_bias, float* scratch,
+                       int T, int n_heads, int n_hh, float decay_lower_bound, cudaStream_t stream,
+                       bool neg_exp_a_prebaked, bool hh_outer) {
+    const int total = T * n_heads;
+    ncpdl::launch(k_gdp_precompute, dim3((total + 7) / 8), dim3(256), 0, stream,
+        q, k, decay_raw, beta_raw, A_log, dt_bias, scratch,
+        T, n_heads, n_hh, decay_lower_bound, neg_exp_a_prebaked, hh_outer);
+}
+
+void nc_gdp_recurrence_precomp(const float* scratch, const __nv_bfloat16* v,
+                               float* ssm_state, __nv_bfloat16* out,
+                               int T, int n_heads, int dv, int n_hh, int variant, cudaStream_t stream,
+                               float* ssm_hist, bool hh_outer) {
+    dim3 grid(n_heads, dv / 8);
+    if (variant == 2) {
+        ncpdl::launch(k_gdp_recurrence_precomp_warp128x4, grid, dim3(256), 0, stream,
+            scratch, v, ssm_state, out, T, n_heads, dv, n_hh, ssm_hist, hh_outer);
+        return;
+    }
+    ncpdl::launch(k_gdp_recurrence_precomp_warp128x8, grid, dim3(128), 0, stream,
+        scratch, v, ssm_state, out, T, n_heads, dv, n_hh, ssm_hist, hh_outer);
+}
+
+// ============================================================================
 // Exact FP32 WY Chunked Prefill for Householder-3 Gated Delta Product (C=32)
 // Exact algebraic identity in FP32 across all SMs (sm_75..sm_120a), zero divergence.
 // ============================================================================

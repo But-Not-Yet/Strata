@@ -400,6 +400,8 @@ struct GpuCtx {
     __nv_bfloat16* d_gdp_beta = nullptr;
     __nv_bfloat16* d_gdp_o = nullptr;
     __nv_bfloat16* d_gdp_onorm = nullptr;
+    float*         d_gdp_opt = nullptr;      // NC_GDP_OPT=1/2 GDP precompute scratch (aliased to d_fp8_deq when it fits)
+    size_t         gdp_opt_bytes = 0;
 
     __nv_bfloat16* d_dsa_fused = nullptr;
     __nv_bfloat16* d_dsa_q = nullptr;
@@ -2221,6 +2223,7 @@ struct NcEngine::Impl {
         const int dg = cfg.gdp_o_dim();
         const int dd = cfg.gdp_n_v_heads;
         const int db = cfg.gdp_n_v_heads * cfg.gdp_num_householder;
+        const bool gdp_parts = nc_prof_gdp_parts_enabled();
 
         const __nv_bfloat16* p_q = g.d_gdp_q;
         const __nv_bfloat16* p_k = g.d_gdp_k;
@@ -2249,6 +2252,7 @@ struct NcEngine::Impl {
                 nc_split_6_bf16(g.d_gdp_fused,
                                 g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
                                 g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+                if (gdp_parts) nc_prof_mark(NC_PROF_GDP_SPLIT, g.stream);
             }
         } else if (w.fused_in_mode == 5) {
             nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2263,6 +2267,7 @@ struct NcEngine::Impl {
                 nc_split_5_bf16(g.d_gdp_fused,
                                 g.d_gdp_q, dq, g.d_gdp_k, dk,
                                 g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+                if (gdp_parts) nc_prof_mark(NC_PROF_GDP_SPLIT, g.stream);
             }
         } else {
             nc_linear(g.cublas, x_in, w.wq, g.d_gdp_q, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2281,10 +2286,23 @@ struct NcEngine::Impl {
                                rec ? st.q_conv_hist : nullptr,
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
+        if (gdp_parts) nc_prof_mark(NC_PROF_GDP_CONV, g.stream);
 
         static const int env_wy_min_t = []() {
             const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
             return (e && *e) ? std::atoi(e) : -1;
+        }();
+        static const int env_gdp_opt = []() {
+            const char* e = std::getenv("NC_GDP_OPT");
+            if (!e || !*e) return 0;
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+                std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) return 0;
+            return std::strcmp(e, "2") == 0 ? 2 : 1;
+        }();
+        static const int env_gdp_opt_min_t = []() {
+            const char* e = std::getenv("NC_GDP_OPT_MIN_T");
+            const int v = (e && *e) ? std::atoi(e) : 16;
+            return v < 1 ? 1 : v;
         }();
         // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
         // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
@@ -2300,25 +2318,42 @@ struct NcEngine::Impl {
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
-        if (!use_wy ||
-            !nc_gdp_wy_prefill(g.cublas, g.d_gdp_wy, g.gdp_wy_bytes,
-                               g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                               p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                               T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
-                               cfg.is_gguf, cfg.gdp_hh_outer)) {
-            nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
-                              p_d, p_b,
-                              w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
-                              T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
-                              cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
-                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+        const bool use_opt = (env_gdp_opt > 0) && !rec && !use_wy &&
+                             T >= env_gdp_opt_min_t && g.d_gdp_opt != nullptr &&
+                             cfg.gdp_qk_head_dim == 128 && (cfg.gdp_v_head_dim & 7) == 0;
+        const bool did_wy = use_wy &&
+            nc_gdp_wy_prefill(g.cublas, g.d_gdp_wy, g.gdp_wy_bytes,
+                              g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                              p_d, p_b, w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                              T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, g.stream,
+                              cfg.is_gguf, cfg.gdp_hh_outer);
+        if (!did_wy) {
+            if (use_opt) {
+                nc_gdp_precompute(g.d_gdp_q_c, g.d_gdp_k_c, p_d, p_b,
+                                  w.A_log, w.dt_bias, g.d_gdp_opt,
+                                  T, cfg.gdp_n_v_heads, cfg.gdp_num_householder,
+                                  cfg.gdp_decay_lower_bound, g.stream, cfg.is_gguf, cfg.gdp_hh_outer);
+                if (gdp_parts) nc_prof_mark(NC_PROF_GDP_PRECOMP, g.stream);
+                nc_gdp_recurrence_precomp(g.d_gdp_opt, g.d_gdp_v_c, st.ssm, g.d_gdp_o,
+                                          T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.gdp_num_householder,
+                                          env_gdp_opt, g.stream, rec ? st.ssm_hist : nullptr, cfg.gdp_hh_outer);
+            } else {
+                nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                                  p_d, p_b,
+                                  w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                                  T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                                  cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
+                                  rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+            }
         }
-        nc_prof_mark(NC_PROF_GDP, g.stream);
+        if (gdp_parts) nc_prof_mark(NC_PROF_GDP_RECUR, g.stream);
+        else nc_prof_mark(NC_PROF_GDP, g.stream);
 
         uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
                             T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
-        nc_prof_mark(NC_PROF_GDP, g.stream);
+        if (gdp_parts) nc_prof_mark(NC_PROF_GDP_ONORM, g.stream);
+        else nc_prof_mark(NC_PROF_GDP, g.stream);
 
         nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
     }
@@ -4136,6 +4171,35 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                           &zero,
                                           wf + 512, 16, 256, 1);
                 cudaStreamSynchronize(g.stream);
+            }
+        }
+        // NC_GDP_OPT=1/2 opt-in GDP precompute scratch (q_hat + k_hat + decay_f + beta_f, all f32):
+        // 4 * Tmax * n_v_heads * (128 * (1 + n_hh) + (1 + n_hh)) bytes = 49,536 B/token for H=24, n_hh=3
+        // (96.75 MiB at Tmax=2048). Aliased onto d_fp8_deq when it is large enough: d_fp8_deq is dead between the
+        // GDP input linears / split and the final wo linear, and is >= m*Tmax*(N+K) bf16 bytes (>=177 MiB at
+        // Tmax=2048 for this model), so the normal path adds 0 VRAM. Otherwise falls back to a dedicated alloc;
+        // if that also fails the opt-in path simply stays disabled (baseline recurrence).
+        {
+            const char* opt_env = std::getenv("NC_GDP_OPT");
+            const bool opt_on = opt_env && *opt_env &&
+                std::strcmp(opt_env, "0") != 0 && std::strcmp(opt_env, "off") != 0 &&
+                std::strcmp(opt_env, "false") != 0 && std::strcmp(opt_env, "no") != 0;
+            if (opt_on && cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && (cfg_.gdp_v_head_dim & 7) == 0) {
+                const size_t opt_floats = nc_gdp_opt_scratch_floats(Tmax, cfg_.gdp_n_v_heads, cfg_.gdp_num_householder);
+                const size_t opt_bytes = opt_floats * sizeof(float);
+                if (g.d_fp8_deq != nullptr && g.fp8_deq_elems * sizeof(__nv_bfloat16) >= opt_bytes) {
+                    g.d_gdp_opt = reinterpret_cast<float*>(g.d_fp8_deq);
+                    g.gdp_opt_bytes = opt_bytes;
+                    std::fprintf(stderr, "[nc] GDP opt precompute scratch: %.2f MiB aliased onto d_fp8_deq (0 extra VRAM)\n",
+                                 (double)opt_bytes / (1024.0 * 1024.0));
+                } else if ((g.d_gdp_opt = g.dev_alloc<float>(opt_floats, err)) != nullptr) {
+                    g.gdp_opt_bytes = opt_bytes;
+                    std::fprintf(stderr, "[nc] GDP opt precompute scratch: %.2f MiB dedicated allocation\n",
+                                 (double)opt_bytes / (1024.0 * 1024.0));
+                } else {
+                    err.clear();
+                    std::fprintf(stderr, "[nc] GDP opt disabled: precompute scratch allocation failed\n");
+                }
             }
         }
         if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
