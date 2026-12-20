@@ -4473,6 +4473,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                                     impl_->eprof_counts, &impl_->eprof_mtp_counts);
     placement_.eprof_mtp_loaded = impl_->mtp.loaded && placement_.eprof_loaded &&
         impl_->eprof_mtp_counts.size() == (size_t)cfg_.num_experts;
+    if (placement_.eprof_mtp_loaded) {
+        // A newly-created MTP eprof row may contain only a few requests while the trunk rows
+        // still hold old counts.  Do not let the per-layer slot allocator starve MTP: treat a
+        // row whose total is < 5% of the average trunk row as not ready and keep uniform MTP slots.
+        unsigned long long mtp_sum = 0;
+        for (uint64_t c : impl_->eprof_mtp_counts) mtp_sum += c;
+        unsigned long long trunk_sum = 0;
+        for (uint64_t c : impl_->eprof_counts) trunk_sum += c;
+        const unsigned long long trunk_avg = cfg_.num_moe_layers > 0 ? trunk_sum / (unsigned long long)cfg_.num_moe_layers : 0;
+        if (trunk_avg > 0 && mtp_sum * 20ULL < trunk_avg) {
+            std::fprintf(stderr, "[nc eprof] MTP profile too small (%llu vs avg trunk %llu); uniform MTP slots this run\n",
+                         mtp_sum, trunk_avg);
+            placement_.eprof_mtp_loaded = false;
+        }
+    }
 
     int total_vram_exp = 0;
     int total_peer_exp = 0;
