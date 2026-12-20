@@ -113,6 +113,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     RATE_WINDOW_S,
     REASONING_CLOSE,
     REASONING_WRAP_UP,
+    REASONING_WRAP_UP_ZH,
     REPEAT_STOP_TOKENS,
     SESSION_WAIT_MAX_S,
     STALL_CPU_EPS_S,
@@ -706,18 +707,23 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 
 
 class ConvCacheLog:
-    """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
-    cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
-    which is the log): read on from where it was last read, from the start of the engine's current run."""
+    """#596: the engine's conversation cache as its log tells it. The engine writes the parked/restored lines to
+    stderr; the log is read on from where it was last read, from the start of the engine's current run. Two log
+    shapes coexist: the old "parked N tokens ...; parked=P bytes=B evictions=E" / "restored N tokens ...; parked=P
+    bytes=B", and the 0.1.48+ shape that carries the entries= family instead ("parked N tokens ...; entries=E
+    bytes=B parks=P snapshot_bytes=... reused_kv_bytes=... dir_bytes=..." and "restored N tokens (...); entries=E
+    disk_bytes=B"). EVICTED is the new engine's separate eviction report ("evicted Z parked record(s) ...;
+    evictions=E"); DROPPED is unchanged across engine versions."""
     # #879: these two completed recovery messages follow ConversationCache::clear(), which removes every parked
     # entry and its retained K/V.  Keep history counters: the clear is not a cache park or restore event.
     CLEARED = re.compile(
         r"strata serve: after non-finite logits \(#879\): (?:the restored session replaces the live one; dropped \d+ parked "
         r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
-    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
+    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens")
+    EVICTED = re.compile(r"conversation cache: evicted \d+ parked record.*?evictions=(\d+)")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    _KV = re.compile(r"(\w+)=(\d+)")                       # any key=value tail: old parked= or new entries= family
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -833,14 +839,22 @@ class ConvCacheLog:
             m = self.EVENT.search(line)
             if m:
                 st = self.state
-                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
-                if m.group(5) is not None:
-                    st["evictions"] = int(m.group(5))
+                for k, v in self._KV.findall(line):   # old "parked=P bytes=B evictions=E", new "entries=E bytes=B parks=..."
+                    if k in ("parked", "entries"):
+                        st["parked"] = int(v)
+                    elif k in ("bytes", "disk_bytes"):
+                        st["bytes"] = int(v)
+                    elif k == "evictions":
+                        st["evictions"] = int(v)
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
                 else:
                     self._refused("put")
+                continue
+            m = self.EVICTED.search(line)
+            if m:
+                self.state["evictions"] = int(m.group(1))
                 continue
             m = self.DROPPED.search(line)
             if m:
@@ -3360,7 +3374,7 @@ class StrataEngine:
         except OSError:
             pass
         finally:
-            if self.proc.poll() is not None:
+            if self.proc is not None and self.proc.poll() is not None:
                 self._last_exit_code = self.proc.returncode
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
@@ -4227,7 +4241,7 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
     `--conversation-cache-min-tokens` (including explicit `0` to park everything), default to 1024 tokens so tiny
     80-190 token side requests (Claude Code titles/summaries/classifications) do not evict a main agent's large parked
     conversation. Only passed when the engine binary supports the flag."""
-    if "--conversation-cache-min-tokens" in args or "--conversation-cache-mib" not in args:
+    if "--conversation-cache-min-tokens" in args or "--conversation-cache-mib" not in args or "--conversation-cache-dir" in args:
         return args
     try:
         idx = args.index("--conversation-cache-mib")
@@ -7172,7 +7186,8 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            fallback_wrap = REASONING_WRAP_UP_ZH if self.family == "qwen4" else REASONING_WRAP_UP
+                            text = (getattr(parser, "wrap_up", None) or fallback_wrap.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
                             text = ("" if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force      # NemoChonk writes [TOOL_CALLS] straight after [/THINK]: no Qwen-style blank line
                         force = None

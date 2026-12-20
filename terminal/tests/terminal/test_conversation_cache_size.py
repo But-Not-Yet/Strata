@@ -94,7 +94,7 @@ class Args(unittest.TestCase):
 
     def test_what_the_person_set_is_never_touched(self):
         for extra in (["--conversation-cache-mib", "0"], ["--conversation-cache-mib", "24576"], ["--prompt-cache", "0"],
-                      ["--conversation-cache-slots", "0"]):
+                      ["--conversation-cache-slots", "0"], ["--conversation-cache-dir", "/var/tmp/strata-cache"]):
             args = ["--native", self.with_model(1), *extra]
             self.assertIs(C.args_with_budget(args, ram=self.BIG), args, extra)
         args = ["--native", self.with_model(1), "--prompt-cache", "6", "--conversation-cache-slots", "2"]

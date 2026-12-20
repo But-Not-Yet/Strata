@@ -128,6 +128,7 @@ REASONING_CLOSE = "\n</think>\n\n"
 
 
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+REASONING_WRAP_UP_ZH = "\n\n思考预算耗尽。立即结束思考并开始执行。如果还需要更多信息，直接调用工具；如果已经足够，直接输出最终答案。不要在思考中继续规划。\n</think>\n\n"
 
 
 # The budget's pass to an engine that says "hold" in READY carries GEN hold=N:ID (N: the reasoning tokens left, ID: the one

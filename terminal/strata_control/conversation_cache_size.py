@@ -61,9 +61,10 @@ def model_mib(args: list) -> float:
 
 
 def wanted(args: list) -> bool:
-    """False when the person set the cache themselves or turned conversation parking off (`--conversation-cache-mib`, `--prompt-cache 0`,
-    `--conversation-cache-slots 0`): such a start is not touched."""
-    if "--conversation-cache-mib" in args:
+    """False when the person set the cache themselves or turned conversation parking off (`--conversation-cache-mib`,
+    `--conversation-cache-dir`, `--prompt-cache 0`, `--conversation-cache-slots 0`): such a start is not touched.  A disk
+    cache (`--conversation-cache-dir`) is authoritative: the RAM cache size (and its automatic budget) does not apply."""
+    if "--conversation-cache-mib" in args or "--conversation-cache-dir" in args:
         return False
     for flag in ("--prompt-cache", "--conversation-cache-slots"):
         value = _value(args, flag)
