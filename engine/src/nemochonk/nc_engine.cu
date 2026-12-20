@@ -204,6 +204,7 @@ struct MoeLayerWeights {
     std::vector<uint8_t> slot_pinned;
     std::vector<uint32_t> slot_used_chunk;
     bool adapt_active = false;
+    uint64_t last_sync_epoch = 0;  // adapt chunk epoch in which this layer's router sync completed
 
     // Async g.copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
     static constexpr int MAX_PROMO_BATCH = 6;
@@ -337,7 +338,7 @@ struct alignas(16) GpuGroupPacket {
 };
 
 struct GpuCtx {
-    static constexpr int PROMO_RING    = 8;
+    static constexpr int PROMO_RING    = 64;
     static constexpr int SINGLE_D2H_MAX_T = 6;
     static constexpr int TASK_PKT_RING = 32;
     static constexpr int GROUP_PKT_RING = 32;
@@ -471,6 +472,7 @@ struct GpuCtx {
     GpuGroupPacket* h_group_pkt = nullptr;
     int             group_pkt_cur = 0;
     cudaEvent_t     ev_router = nullptr;
+    cudaEvent_t     adapt_done_ev = nullptr;  // marks end of current chunk's compute for copy_stream swap waits
 
     // --cuda-graph: one executable graph per (block, T, GDP-history, q8) decode / verify segment; keys whose capture
     // failed run eagerly from then on.
@@ -572,6 +574,7 @@ struct GpuCtx {
         n_rb_desc = 0;
         rb_max_bytes = 0;
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
+        if (adapt_done_ev) { cudaEventDestroy(adapt_done_ev); adapt_done_ev = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
@@ -2513,7 +2516,7 @@ struct NcEngine::Impl {
             cudaEventSynchronize(g.ev_router);
             prof_router_wait.stop();
         }
-        if (adapt_on) g.router_sync_epoch = adapt_chunk_epoch;
+        if (adapt_on) { g.router_sync_epoch = adapt_chunk_epoch; m.last_sync_epoch = adapt_chunk_epoch; }
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -3280,15 +3283,18 @@ struct NcEngine::Impl {
             al.gpu_slot = bw.gpu_slot;
             layers.push_back(al);
         }
-        if (mtp.loaded) {
+        if (!mtp.moe.expert_usage.empty() || mtp.moe.adapt_active) {
             AdaptLayer al;
             al.m = &mtp.moe;
             al.gpu_slot = mtp.gpu_slot;
             layers.push_back(al);
         }
 
-        // 1) Drain any copies still in flight per layer so mappings are consistent, then decay every layer's usage.
-        for (auto& al : layers) {
+        // 1) Drain any copies still in flight per layer so mappings are consistent, snapshot usage
+        // (selection uses pre-decay snapshot, Qwen4 semantics), then decay every layer's usage.
+        std::vector<std::vector<float>> usage_snaps(layers.size());
+        for (size_t li = 0; li < layers.size(); ++li) {
+            auto& al = layers[li];
             auto& m = *al.m;
             if (m.promo_in_flight && m.promo_ev != nullptr && al.gpu_slot >= 0 &&
                 al.gpu_slot < (int)gpus.size()) {
@@ -3304,6 +3310,7 @@ struct NcEngine::Impl {
             }
             al.busy = m.promo_in_flight;
             if (!m.expert_usage.empty()) {
+                usage_snaps[li] = m.expert_usage;
                 for (float& u : m.expert_usage) u *= adapt.decay;
             }
         }
@@ -3315,10 +3322,11 @@ struct NcEngine::Impl {
             MoeLayerWeights& m = *al.m;
             if (al.busy || !m.adapt_active || m.vram_slots <= 0 || m.pinned_mxfp4_no_host) continue;
             if (al.gpu_slot < 0 || al.gpu_slot >= (int)gpus.size()) continue;
-            if (gpus[(size_t)al.gpu_slot].router_sync_epoch != adapt_chunk_epoch) continue;
+            if (m.last_sync_epoch != adapt_chunk_epoch) continue;
             if (m.host_arena == nullptr || m.eb.total() == 0) continue;
             const int E = (int)m.slices.size();
             if (E <= 0 || (int)m.expert_usage.size() != E) continue;
+            if (usage_snaps[li].size() != (size_t)E) continue;
             if ((int)m.expert_to_slot.size() != E || (int)m.slot_to_expert.size() != m.vram_slots) continue;
             std::vector<uint8_t> blocked((size_t)m.vram_slots, 0);
             for (int s = 0; s < m.vram_slots; ++s) {
@@ -3339,15 +3347,13 @@ struct NcEngine::Impl {
             }
             const std::vector<int>* peer_map = m.peer_expert_to_slot.empty() ? nullptr : &m.peer_expert_to_slot;
             nc_adapt_select_layer_swaps((int)li, al.gpu_slot, E, m.vram_slots, m.expert_to_slot,
-                                        m.slot_to_expert, peer_map, m.expert_usage, blocked, promotable,
+                                        m.slot_to_expert, peer_map, usage_snaps[li], blocked, promotable,
                                         &m.slot_last_use, adapt.min_usage, adapt.min_gain, selected);
         }
         nc_adapt_order_swaps(selected, adapt.swaps);
 
-        // 2b) The current chunk's kernels may still be reading a victim slot. Synchronize the compute
-        // stream of every GPU that will receive a swap before the copy_stream overwrites any slot.
-        // (One sync per involved GPU per adaptive round; this is what lets us use all non-pinned resident
-        // slots as victims instead of freezing whenever every slot was touched in the chunk.)
+        // 2b) The current chunk's kernels may still be reading a victim slot. Record an event on each
+        // involved GPU's compute stream and make copy_stream wait on it; the host stays non-blocking.
         {
             std::vector<int> gsync;
             for (const auto& sw : selected) {
@@ -3360,9 +3366,12 @@ struct NcEngine::Impl {
             for (int gi : gsync) {
                 auto& g = gpus[(size_t)gi];
                 cudaSetDevice(g.dev_id);
-                cudaError_t se = cudaStreamSynchronize(g.stream);
-                if (se != cudaSuccess) {
-                    std::fprintf(stderr, "[nc adapt] compute stream sync failed before swap: %s\n", cudaGetErrorString(se));
+                if (g.adapt_done_ev == nullptr) { selected.clear(); break; }
+                cudaError_t re = cudaEventRecord(g.adapt_done_ev, g.stream);
+                cudaError_t we = (re == cudaSuccess) ? cudaStreamWaitEvent(g.copy_stream, g.adapt_done_ev, 0) : re;
+                if (re != cudaSuccess || we != cudaSuccess) {
+                    std::fprintf(stderr, "[nc adapt] adapt fence failed: %s\n",
+                                 cudaGetErrorString(re != cudaSuccess ? re : we));
                     cudaGetLastError();
                     selected.clear();
                     break;
@@ -3390,12 +3399,8 @@ struct NcEngine::Impl {
             int ri = g.promo_ring_cur;
             if (g.h_promo_ring[ri] == nullptr) continue;
             if (cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) {
-                cudaError_t se = cudaEventSynchronize(g.promo_ring_ev[ri]);
-                if (se != cudaSuccess) {
-                    std::fprintf(stderr, "[nc adapt] promo ring wait failed: %s\n", cudaGetErrorString(se));
-                    cudaGetLastError();
-                    continue;
-                }
+                // Ring is full: stop launching this round rather than blocking the request thread.
+                break;
             }
             std::memcpy(g.h_promo_ring[ri], m.host_w1_p(sw.cand), m.eb.total());
             cudaError_t ce = cudaMemcpyAsync(m.gpu_slot_base(sw.victim_slot, m.eb), g.h_promo_ring[ri],
@@ -4258,6 +4263,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
         NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.adapt_done_ev, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
             NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
