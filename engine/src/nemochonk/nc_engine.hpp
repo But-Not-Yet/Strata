@@ -49,6 +49,7 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    bool park_live = false;             // --park-live 0|1: keep one whole-session host snapshot (DSA KV + GDP + MTP) and swap it in/out on displacement
     bool quiet = false;
 };
 
@@ -269,6 +270,8 @@ inline int nc_max_verify_drafts(int requested, int max_chunk) {
     return std::max(0, std::min(requested, max_chunk - 1));
 }
 
+struct NcLiveSessionSnap;
+
 class NcEngine {
 public:
     NcEngine();
@@ -290,6 +293,17 @@ public:
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+
+    // --park-live: one in-memory parked session slot holding the full live session state (trunk DSA K/V/idx
+    // caches for [0, cur_pos), 32 GDP conv/ssm states, saved_last_h, MTP cache/pos/tokens, and the
+    // prefix_kv tracker + checkpoints that belong to that session). Fail-open helpers for run_serve.
+    bool has_parked_session() const;
+    int parked_pos() const;
+    bool prompt_continues_active_session(const int* token_ids, int prompt_len) const;
+    bool prompt_continues_parked_session(const int* token_ids, int prompt_len) const;
+    bool capture_live_session(std::string& err);   // active -> parked slot (replaces any older parked session)
+    bool restore_live_session(std::string& err);   // parked -> active (consumes the parked slot)
+    bool swap_to_parked_session(std::string& err); // park active (if any) into the slot, then restore the old parked target
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -340,6 +354,8 @@ public:
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
+    bool capture_live_into(NcLiveSessionSnap& out, std::string& err);
+    bool restore_live_from(const NcLiveSessionSnap& snap, std::string& err);
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
