@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
+#include "nc_prof.hpp"
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -45,6 +46,71 @@ static int current_device_sm() {
     int dev = 0;
     cudaGetDevice(&dev);
     return nc_device_sm_version(dev);
+}
+
+// ---- HIP (gfx11/gfx12) f16 WMMA experiment gates ----
+static bool nc_hip_wmma_arch_ok() {
+#if defined(STRATA_USE_HIP)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static int cache[16] = {};
+    if (dev >= 0 && dev < 16 && cache[dev] != 0) return cache[dev] > 0;
+    cudaDeviceProp p{};
+    bool ok = false;
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        const char* g = p.gcnArchName;
+        ok = (g != nullptr) && (std::strncmp(g, "gfx110", 6) == 0 || std::strncmp(g, "gfx115", 6) == 0 ||
+                                std::strncmp(g, "gfx120", 6) == 0);
+    }
+    if (dev >= 0 && dev < 16) cache[dev] = ok ? 1 : -1;
+    return ok;
+#else
+    return false;
+#endif
+}
+
+static bool nc_env_truthy(const char* v) {
+    if (!v || !*v) return false;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+}
+
+bool nc_hip_wmma_grouped_enabled() {
+#if defined(STRATA_USE_HIP)
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    const char* v = std::getenv("NC_HIP_WMMA_GROUPED");
+    if (!v || !*v) v = std::getenv("NC_HIP_WMMA");  // short alias
+    const bool requested = nc_env_truthy(v);
+    bool ok = false;
+    if (requested) {
+        ok = nc_hip_wmma_arch_ok();
+        if (!ok) {
+            std::fprintf(stderr, "[nc] NC_HIP_WMMA_GROUPED requested but this device has no f16 WMMA path; keeping scalar grouped experts\n");
+        }
+    }
+    cached = ok ? 1 : 0;
+    if (ok) std::fprintf(stderr, "[nc] HIP f16 WMMA grouped MXFP4 experts enabled (W1/W2, up to 16 tokens/group)\n");
+    return ok;
+#else
+    return false;
+#endif
+}
+
+bool nc_hip_dsa_wmma_enabled() {
+#if defined(STRATA_USE_HIP)
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    const char* v = std::getenv("NC_HIP_DSA_WMMA");
+    // Default on for supported AMD archs (gfx11/gfx12); NC_HIP_DSA_WMMA=0 turns it off.
+    const bool requested = (v && *v) ? nc_env_truthy(v) : true;
+    const bool ok = requested && nc_hip_wmma_arch_ok();
+    cached = ok ? 1 : 0;
+    if (ok) std::fprintf(stderr, "[nc] HIP f16 WMMA DSA indexer enabled for T>=16\n");
+    return ok;
+#else
+    return false;
+#endif
 }
 
 // ---- Cross-SM (sm_75..sm_120) bit-exact BF16 device helpers ----
@@ -149,6 +215,8 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
     return v;
 }
+
+#include "nc_hip_wmma.inc"
 
 // ============================================================================
 // 1. Wide Residual (3 FP32 streams) - Single-Pass float4 Vectorized Roofline
@@ -1318,22 +1386,27 @@ void nc_linear(cublasHandle_t handle,
                size_t scratch_elems) {
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
         return;
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
         return;
     }
     if (!W.is_fp8 && W.qtype == NcQuantType::BF16) {
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
         return;
     }
     if (M == 1 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_m1<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, W.N, W.K);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
         return;
     }
     if (M <= 6 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
         return;
     }
     const int64_t total = (int64_t)W.N * W.K;
@@ -1351,6 +1424,7 @@ void nc_linear(cublasHandle_t handle,
                 k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(
                     A + (int64_t)m * W.K, W.fp8, W.e8m0, C + (int64_t)m * W.N, mc, W.N, W.K);
             }
+            nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
             return;
         }
         std::fprintf(stderr, "[nc] ERROR: nc_linear FP8 scratch undersized (have=%zu need=%zu ptr=%p)\n",
@@ -1359,7 +1433,9 @@ void nc_linear(cublasHandle_t handle,
     }
     if (has_bf16_tc) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
+        nc_prof_mark(NC_PROF_LINEAR_DEQUANT, stream);
         nc_bf16_linear(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
     } else if (fp32_pf) {
         float* w_f32 = reinterpret_cast<float*>(scratch);
         float* a_f32 = w_f32 + total;
@@ -1367,12 +1443,14 @@ void nc_linear(cublasHandle_t handle,
         k_fp8_block32_dequant_f32<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, w_f32, W.N, W.K);
         int64_t na = (int64_t)M * W.K, nc = (int64_t)M * W.N;
         k_bf16_to_f32_cvt<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f32, na);
+        nc_prof_mark(NC_PROF_LINEAR_DEQUANT, stream);
         cublasSetStream(handle, stream);
         const float alpha = 1.0f, beta = 0.0f;
         nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
                      w_f32, CUDA_R_32F, W.K, a_f32, CUDA_R_32F, W.K, &beta,
                      c_f32, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_linear fp8 f32");
         k_f32_to_bf16_cvt<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f32, C, nc);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(scratch);
         __half* a_f16 = w_f16 + total;
@@ -1380,12 +1458,14 @@ void nc_linear(cublasHandle_t handle,
         k_fp8_block32_dequant_f16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, w_f16, W.N, W.K);
         int64_t na = (int64_t)M * W.K, nc = (int64_t)M * W.N;
         k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
+        nc_prof_mark(NC_PROF_LINEAR_DEQUANT, stream);
         cublasSetStream(handle, stream);
         const float alpha = 1.0f, beta = 0.0f;
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
                      w_f16, CUDA_R_16F, W.K, a_f16, CUDA_R_16F, W.K, &beta,
                      c_f16, CUDA_R_16F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, nc);
+        nc_prof_mark(NC_PROF_LINEAR_HIPBLAS, stream);
     }
 }
 
@@ -3050,20 +3130,28 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-#if !defined(STRATA_USE_HIP)
-    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
-        dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
-        k_dsa_indexer_scores_tc<<<grid_tc, 64, 0, stream>>>(
-            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
-    } else
-#else
+#if defined(STRATA_USE_HIP)
     (void)use_tc;
-#endif
-    {
+    if (nc_hip_dsa_wmma_enabled() && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        dim3 grid_hip((max_kv + 31) / 32, (T + 31) / 32);
+        k_dsa_indexer_scores_hip_wmma<<<grid_hip, 64, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
+#else
+    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
+        k_dsa_indexer_scores_tc<<<grid_tc, 64, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else {
+        dim3 grid((max_kv + 7) / 8, T);
+        k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
+    }
+#endif
 
     if (scores_only) return;
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
@@ -3807,16 +3895,20 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
 //     - W1 (L=768/1536): 8 lanes/row (16 rows/block, exact 128B cache-line coalescing)
 //     - W2 (I=4096/7168): 32 lanes/row (4 rows/block, 512B coalesced loads)
 // ============================================================================
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || (defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__))
 __device__ __forceinline__ uint32_t nc_prmt_u32(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(STRATA_USE_HIP)
+    return __byte_perm(a, b, sel);  // hip_compat maps this to v_perm_b32 (same selection as PTX prmt.b32)
+#else
     uint32_t v;
     asm("prmt.b32 %0,%1,%2,%3;" : "=r"(v) : "r"(a), "r"(b), "r"(sel));
     return v;
+#endif
 }
 #endif
 
 __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || (defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__))
     // Exact 3-instruction prmt.b32 branchless E2M1 -> 2*BF16 LUT (0 divergence across all 16 nibbles)
     float s = 0.0f;
     const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
@@ -4627,6 +4719,18 @@ void nc_mxfp4_experts_gpu_grouped(
     bool use_tc) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
+    if (nc_hip_wmma_grouped_enabled() && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        dim3 g1((inter_dim + 127) / 128, n_groups);
+        k_mxfp4_w1_hip_wmma<<<g1, 256, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, inter_scratch,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+
+        dim3 g2((latent_dim + 127) / 128, n_groups);
+        k_mxfp4_w2_hip_wmma<<<g2, 256, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+            latent_dim, inter_dim);
+        return;
+    }
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
