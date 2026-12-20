@@ -37,6 +37,21 @@ __device__ __forceinline__ __nv_bfloat16 kq_f32_to_bf16(float x) {
 #endif
 }
 
+// Raw BF16 bits for the packed Q8_0 fast path: identical rounding to kq_f32_to_bf16 above.
+__device__ __forceinline__ unsigned short kq_f32_to_bf16_bits(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat16 h = __float2bfloat16(x);
+    unsigned short raw;
+    memcpy(&raw, &h, sizeof(raw));
+    return raw;
+#else
+    unsigned int bits = __float_as_uint(x);
+    unsigned int lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return (unsigned short)(bits >> 16);
+#endif
+}
+
 __device__ __forceinline__ float kq_clamped_relu2(float x, float clamp_scale) {
     if (x <= 0.0f) return 0.0f;
     float c = clamp_scale * tanhf(x / clamp_scale);
@@ -1006,6 +1021,50 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q);
 }
 
+// Q8_0 -> BF16 fast path (opt-in NC_Q8_DEQUANT_FAST=1, gfx1100 / CUDA bf16 builds).
+// One warp handles 8 consecutive 34-byte Q8_0 blocks (256 elements) per grid-stride step.
+// Within a warp: block_in_group = lane >> 2, qoff = (lane & 3) * 8; four lanes cover one
+// block's 32 int8 payload as four 8-byte quarters. Each quarter is four 2-byte __ldg loads
+// (34-byte block stride makes the payload only 2-byte aligned on odd blocks), yielding 8
+// consecutive outputs and one 16-byte uint4 store at dst[group*256 + lane*8] (a contiguous
+// 512-byte warp store). Scale is loaded once per lane and reused for its 8 elements.
+// Arithmetic and rounding are bit-identical to k_dequant_q8_0: half scale -> float,
+// d * (float)int8 in f32, then the same BF16 RNE bit rounding.
+__global__ void __launch_bounds__(128, 8)
+k_dequant_q8_0_bf16_fast(const uint8_t* __restrict__ src,
+                         __nv_bfloat16* __restrict__ dst, int64_t nb) {
+    const int lane = (int)(threadIdx.x & 31u);
+    const int b_in_group = lane >> 2;          // 0..7
+    const int qoff = (lane & 3) * 8;           // 0, 8, 16, 24 within a block
+    const int64_t groups = (nb + 7) >> 3;
+    const int64_t total_warps = (int64_t)gridDim.x * 4;
+    for (int64_t g = (int64_t)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+         g < groups; g += total_warps) {
+        const int64_t b = (g << 3) + b_in_group;
+        if (b >= nb) continue;
+        const uint8_t* p = src + b * 34;
+        const float d = ld_f16_f32(p);
+        const uint32_t u0 = ld_u16(p + 2 + qoff + 0);
+        const uint32_t u1 = ld_u16(p + 2 + qoff + 2);
+        const uint32_t u2 = ld_u16(p + 2 + qoff + 4);
+        const uint32_t u3 = ld_u16(p + 2 + qoff + 6);
+        const float v0 = d * (float)((int)((u0 & 0xFFu) ^ 0x80u) - 0x80);
+        const float v1 = d * (float)((int)(((u0 >> 8) & 0xFFu) ^ 0x80u) - 0x80);
+        const float v2 = d * (float)((int)((u1 & 0xFFu) ^ 0x80u) - 0x80);
+        const float v3 = d * (float)((int)(((u1 >> 8) & 0xFFu) ^ 0x80u) - 0x80);
+        const float v4 = d * (float)((int)((u2 & 0xFFu) ^ 0x80u) - 0x80);
+        const float v5 = d * (float)((int)(((u2 >> 8) & 0xFFu) ^ 0x80u) - 0x80);
+        const float v6 = d * (float)((int)((u3 & 0xFFu) ^ 0x80u) - 0x80);
+        const float v7 = d * (float)((int)(((u3 >> 8) & 0xFFu) ^ 0x80u) - 0x80);
+        uint4 out;
+        out.x = (uint32_t)kq_f32_to_bf16_bits(v0) | ((uint32_t)kq_f32_to_bf16_bits(v1) << 16);
+        out.y = (uint32_t)kq_f32_to_bf16_bits(v2) | ((uint32_t)kq_f32_to_bf16_bits(v3) << 16);
+        out.z = (uint32_t)kq_f32_to_bf16_bits(v4) | ((uint32_t)kq_f32_to_bf16_bits(v5) << 16);
+        out.w = (uint32_t)kq_f32_to_bf16_bits(v6) | ((uint32_t)kq_f32_to_bf16_bits(v7) << 16);
+        *reinterpret_cast<uint4*>(dst + (b << 5) + qoff) = out;
+    }
+}
+
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(kq_bf16_to_f32(in[i]));
@@ -1400,6 +1459,18 @@ template <typename DstT>
 void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
     if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
+        if constexpr (std::is_same<DstT, __nv_bfloat16>::value) {
+            const char* fast_env = std::getenv("NC_Q8_DEQUANT_FAST");
+            const bool fast = fast_env != nullptr && std::atoi(fast_env) != 0;
+            const bool aligned16 = (reinterpret_cast<uintptr_t>(dst) & 15u) == 0;
+            if (fast && aligned16 && nb > 0) {
+                const int64_t groups = (nb + 7) >> 3;
+                const int64_t want = (groups + 3) / 4;   // 4 warps per 128-thread CTA
+                const int grid = (int)(want > 8192 ? 8192 : want);
+                k_dequant_q8_0_bf16_fast<<<grid, 128, 0, stream>>>(src, reinterpret_cast<__nv_bfloat16*>(dst), nb);
+                return;
+            }
+        }
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
     } else {
         int64_t nsb = total_elems / 256;
