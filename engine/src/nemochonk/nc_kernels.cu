@@ -3918,8 +3918,11 @@ __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv)
         const uint32_t k = n & 0x7777u;
         const uint32_t lo = nc_prmt_u32(0x40008000u, 0x4000c080u, k);
         uint32_t hi = nc_prmt_u32(0x40403f00u, 0x41414040u, k);
-        const uint32_t sign = nc_prmt_u32(0x80808080u, 0x80808080u, n);
-        hi |= (sign << 1) & 0x80808080u;
+        // Sign mask per nibble: PTX prmt with selector bit3 set sign-extends the selected byte (0x80 -> 0xff),
+        // while hip_compat::byte_perm masks the selector to 3 bits and drops bit3.  Build the same 0x80-per-byte
+        // mask explicitly: nibble i sign bit -> byte i bit7.  (Was the HIP T=1 MXFP4 corruption.)
+        hi |= ((n & 0x0008u) << 4) | ((n & 0x0080u) << 8) |
+              ((n & 0x0800u) << 12) | ((n & 0x8000u) << 16);
         #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const uint32_t p = __byte_perm(lo, hi, u ? 0x7362u : 0x5140u);
