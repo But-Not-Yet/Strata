@@ -378,6 +378,7 @@ private:
     void free_dyn_scratch();
     void free_dyn_expert_pools();
     bool alloc_dyn_expert_pools(std::string& err);
+    bool extend_dyn_decode_pool(std::string& err);
     bool switch_dyn_workspace(bool prefill, std::string& err);
 
     struct Impl;

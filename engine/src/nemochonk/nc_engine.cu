@@ -183,6 +183,10 @@ struct MoeLayerWeights {
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     uint8_t* d_expert_pool = nullptr;
     int vram_slots = 0;
+    // v20 Keep-A: keep the prefill pool as segment 1 and append a second pool segment for decode
+    uint8_t* d_expert_pool2 = nullptr;
+    int vram_slots1 = 0;
+    int vram_slots2 = 0;
 
     // Asymmetric Peer GPU VRAM resident pool (when --peer-device >= 0; permanently pinned, no host RAM copy)
     uint8_t* d_peer_expert_pool = nullptr;
@@ -255,7 +259,10 @@ struct MoeLayerWeights {
     const uint8_t* host_w2_p(int e) const { return host_arena.get() + slices[(size_t)e].w2_off; }
     const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr; }
 
-    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const { return d_expert_pool + (size_t)slot * eb.total(); }
+    uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const {
+        if (slot < vram_slots1) return d_expert_pool + (size_t)slot * eb.total();
+        return d_expert_pool2 + (size_t)(slot - vram_slots1) * eb.total();
+    }
     const uint8_t* gpu_w1_p(int slot, const ExpertBytes& eb) const { return gpu_slot_base(slot, eb); }
     const uint8_t* gpu_w1_s(int slot, const ExpertBytes& eb) const { return gpu_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* gpu_w2_p(int slot, const ExpertBytes& eb) const { return gpu_w1_s(slot, eb) + eb.w1_scale; }
@@ -1494,6 +1501,9 @@ struct NcEngine::Impl {
         m.init_cache_stats(in_vram, in_peer, E);
         m.lru_clock = 1;
 
+        if (m.d_expert_pool2) { g.dev_free((void*)m.d_expert_pool2); m.d_expert_pool2 = nullptr; }
+        m.vram_slots1 = m.vram_slots;
+        m.vram_slots2 = 0;
         if (m.vram_slots > 0 && !m.d_expert_pool) {
             cudaSetDevice(g.dev_id);
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * eb.total(), err);
@@ -2058,6 +2068,9 @@ struct NcEngine::Impl {
         m.init_cache_stats(in_vram, in_peer, E);
         m.lru_clock = 1;
 
+        if (m.d_expert_pool2) { g.dev_free((void*)m.d_expert_pool2); m.d_expert_pool2 = nullptr; }
+        m.vram_slots1 = m.vram_slots;
+        m.vram_slots2 = 0;
         if (m.vram_slots > 0 && !m.d_expert_pool) {
             cudaSetDevice(g.dev_id);
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * m.eb.total(), err);
@@ -4119,7 +4132,10 @@ void NcEngine::free_dyn_expert_pools() {
         auto& m = bw.moe;
         if (m.promo_ev) { cudaEventDestroy(m.promo_ev); m.promo_ev = nullptr; }
         if (m.d_expert_pool) { g.dev_free((void*)m.d_expert_pool); m.d_expert_pool = nullptr; }
+        if (m.d_expert_pool2) { g.dev_free((void*)m.d_expert_pool2); m.d_expert_pool2 = nullptr; }
         m.vram_slots = 0;
+        m.vram_slots1 = 0;
+        m.vram_slots2 = 0;
         m.peer_vram_slots = 0;
         m.adapt_active = false;
         m.promo_in_flight = false;
@@ -4217,6 +4233,147 @@ bool NcEngine::alloc_dyn_expert_pools(std::string& err) {
     return true;
 }
 
+bool NcEngine::extend_dyn_decode_pool(std::string& err) {
+    if (!impl_ || impl_->gpus.size() != 1) { err = "keep-A decode restore requires one GPU"; return false; }
+    auto& g = impl_->gpus[0];
+    cudaSetDevice(g.dev_id);
+
+    // Drain/commit pending prefill adaptive promotions so the host map matches the physical A pool,
+    // then drop the promotion event state before keeping the pool resident.
+    for (auto& bw : impl_->blocks) {
+        if (bw.spec.ffn != FfnKind::MOE) continue;
+        auto& m = bw.moe;
+        if (m.promo_in_flight && m.promo_ev) {
+            cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id);
+            cudaError_t we = cudaEventSynchronize(m.promo_ev);
+            if (we == cudaSuccess) impl_->commit_moe_promotions(m);
+            else { cudaGetLastError(); m.promo_in_flight = false; m.promo_count = 0; }
+        } else {
+            m.promo_in_flight = false;
+            m.promo_count = 0;
+        }
+        if (m.promo_ev) { cudaEventDestroy(m.promo_ev); m.promo_ev = nullptr; }
+    }
+    for (auto& gp : impl_->gpus) {
+        if (gp.stream) cudaStreamSynchronize(gp.stream);
+        if (gp.copy_stream) cudaStreamSynchronize(gp.copy_stream);
+    }
+
+    free_dyn_scratch();
+    if (!alloc_dyn_scratch(impl_->dyn_decode_tmax, 0, err)) return false;
+    cudaError_t ce = cudaDeviceSynchronize();
+    if (ce != cudaSuccess) { err = std::string("keep-A sync failed: ") + cudaGetErrorString(ce); return false; }
+
+    size_t free_b = 0, tot_b = 0;
+    cudaMemGetInfo(&free_b, &tot_b);
+    size_t reserve_b = (size_t)(opts_.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
+    size_t avail_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+    if (opts_.vram_experts_cap_gib >= 0.0) {
+        size_t cap_b = (size_t)(opts_.vram_experts_cap_gib * 1024.0 * 1024.0 * 1024.0);
+        avail_b = std::min(avail_b, cap_b);
+    }
+    std::vector<MoeLayerWeights*> moes;
+    for (auto& bw : impl_->blocks) if (bw.spec.ffn == FfnKind::MOE) moes.push_back(&bw.moe);
+    if (moes.empty()) { err = "keep-A: no MoE layers"; return false; }
+    size_t sum_eb = 0;
+    for (auto* mp : moes) sum_eb += mp->eb.total();
+    if (sum_eb == 0) { err = "keep-A: zero expert size"; return false; }
+    int extra = (int)(avail_b / sum_eb);
+    extra = std::min(extra, cfg_.num_experts);
+    if (extra <= 0) { err = "keep-A: no VRAM budget for B segment"; return false; }
+
+    for (auto& gp : impl_->gpus) cudaSetDevice(gp.dev_id);
+    placement_.expert_vram_gib[0] = 0.0;
+    long long total_slots = 0;
+    double host_gib = 0.0;
+    for (size_t i = 0; i < moes.size(); ++i) {
+        MoeLayerWeights* mp = moes[i];
+        int mi = mp->moe_layer_index;
+        const uint64_t* hot_ptr = nullptr;
+        if (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers &&
+            impl_->eprof_counts.size() >= (size_t)(mi + 1) * (size_t)cfg_.num_experts) {
+            hot_ptr = impl_->eprof_counts.data() + (size_t)mi * (size_t)cfg_.num_experts;
+        }
+        const int s1 = mp->vram_slots;
+        if (s1 <= 0 || mp->d_expert_pool == nullptr) {
+            err = "keep-A: prefill A pool missing";
+            return false;
+        }
+        mp->vram_slots1 = s1;
+        mp->vram_slots2 = 0;
+        std::vector<int> order((size_t)cfg_.num_experts);
+        std::iota(order.begin(), order.end(), 0);
+        if (hot_ptr) {
+            std::stable_sort(order.begin(), order.end(),
+                             [hot_ptr](int a, int b) { return hot_ptr[a] > hot_ptr[b]; });
+        }
+        std::vector<int> new_experts;
+        new_experts.reserve((size_t)extra);
+        for (int e : order) {
+            if ((int)new_experts.size() >= extra) break;
+            if ((size_t)e >= mp->expert_to_slot.size() || mp->expert_to_slot[(size_t)e] >= 0) continue;
+            new_experts.push_back(e);
+        }
+        const int add = (int)new_experts.size();
+        if (add > 0) {
+            cudaSetDevice(g.dev_id);
+            mp->d_expert_pool2 = g.dev_alloc<uint8_t>((size_t)add * mp->eb.total(), err);
+            if (!mp->d_expert_pool2) return false;
+        }
+        mp->vram_slots2 = add;
+        mp->vram_slots = s1 + add;
+        mp->slot_to_expert.resize((size_t)mp->vram_slots, -1);
+        mp->slot_last_use.assign((size_t)mp->vram_slots, 0);
+        for (int j = 0; j < add; ++j) {
+            const int e = new_experts[(size_t)j];
+            const int slot = s1 + j;
+            mp->slot_to_expert[(size_t)slot] = e;
+            mp->expert_to_slot[(size_t)e] = slot;
+            cudaError_t he = cudaMemcpy(mp->gpu_slot_base(slot, mp->eb), mp->host_w1_p(e),
+                                        mp->eb.total(), cudaMemcpyHostToDevice);
+            if (he != cudaSuccess) {
+                err = std::string("keep-A H2D failed: ") + cudaGetErrorString(he);
+                return false;
+            }
+        }
+        std::vector<bool> in_vram((size_t)cfg_.num_experts, false);
+        std::vector<bool> in_peer((size_t)cfg_.num_experts, false);
+        for (int s = 0; s < mp->vram_slots; ++s) {
+            int e = mp->slot_to_expert[(size_t)s];
+            if (e >= 0 && e < cfg_.num_experts) in_vram[(size_t)e] = true;
+        }
+        mp->init_cache_stats(in_vram, in_peer, cfg_.num_experts);
+        mp->lru_clock = 1;
+        if (impl_->adapt.enabled) {
+            mp->expert_usage.assign((size_t)cfg_.num_experts, 0.0f);
+            mp->slot_used_chunk.assign((size_t)mp->vram_slots, 0);
+            mp->slot_pinned.assign((size_t)mp->vram_slots, 0);
+            mp->adapt_active = mp->vram_slots > 0 && !mp->pinned_mxfp4_no_host;
+            if (mp->adapt_active && hot_ptr != nullptr && impl_->adapt.pin_frac > 0.0f) {
+                nc_adapt_compute_pinned_slots(hot_ptr, cfg_.num_experts, mp->slot_to_expert, mp->vram_slots,
+                                              impl_->adapt.pin_frac, mp->slot_pinned);
+            }
+        }
+        if ((opts_.promote_thresh > 0 || impl_->adapt.enabled) && !mp->pinned_mxfp4_no_host) {
+            cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming);
+        }
+        if (impl_->adapt.enabled) mp->adapt_active = mp->adapt_active && mp->promo_ev != nullptr;
+        total_slots += mp->vram_slots;
+        placement_.expert_vram_gib[0] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+        host_gib += (double)mp->host_arena_bytes / (1024.0 * 1024.0 * 1024.0);
+    }
+    placement_.vram_slots_per_moe[0] = (int)(total_slots / (long long)moes.size());
+    placement_.total_vram_experts = (int)total_slots;
+    placement_.total_peer_experts = 0;
+    placement_.total_moe_experts = cfg_.num_moe_layers * cfg_.num_experts;
+    placement_.expert_ram_gib = host_gib;
+    impl_->workspace_mode = 0;
+    impl_->workspace_tmax = impl_->dyn_decode_tmax;
+    std::fprintf(stderr, "[nc dyn] kept prefill A segment: decode total %lld slots, avg %.1f slots/MoE (B extra up to %d/MoE), host arena %.2f GiB\n",
+                 total_slots, (double)total_slots / (double)moes.size(), extra, host_gib);
+    return true;
+}
+
 bool NcEngine::switch_dyn_workspace(bool prefill, std::string& err) {
     if (!impl_ || !impl_->dyn_workspace) return true;
     const int target = prefill ? 1 : 0;
@@ -4225,6 +4382,22 @@ bool NcEngine::switch_dyn_workspace(bool prefill, std::string& err) {
     for (auto& g : impl_->gpus) {
         if (g.stream) cudaStreamSynchronize(g.stream);
         if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
+    }
+    const char* rmode = std::getenv("STRATA_DYN_RESTORE_MODE");
+    const bool keep_a_mode = rmode && (std::strcmp(rmode, "keep_a") == 0 || std::strcmp(rmode, "overlap") == 0);
+    if (!prefill && keep_a_mode && impl_->workspace_mode == 1 && impl_->workspace_tmax > 0) {
+        std::string kerr;
+        if (extend_dyn_decode_pool(kerr)) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[nc dyn] switched to decode workspace (keep-A): Tmax=%d, slots/MoE=%d, %.1f ms\n",
+                         impl_->dyn_decode_tmax, placement_.vram_slots_per_moe[0], ms);
+            return true;
+        }
+        std::fprintf(stderr, "[nc dyn] keep-A decode restore failed (%s); falling back to full rebuild\n", kerr.c_str());
+        free_dyn_expert_pools();
+        free_dyn_scratch();
+        impl_->workspace_mode = -1;
+        impl_->workspace_tmax = 0;
     }
     free_dyn_expert_pools();
     const int T = prefill ? impl_->dyn_prefill_chunk : impl_->dyn_decode_tmax;
