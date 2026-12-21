@@ -3894,6 +3894,23 @@ bool NcEngine::alloc_dyn_scratch(int T, int mode, std::string& err) {
 
     const int H = cfg_.dim, R = cfg_.num_residuals, L = cfg_.expert_latent_dim, I = cfg_.expert_hidden_dim;
     const int K = cfg_.num_experts_per_tok;
+    const size_t l_cs = nc_act_img_col_bytes(L);
+    const bool direct_gather_lat = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
+    bool all_moe_kq_wmma = impl_->is_gguf && nc_hip_wmma_grouped_enabled() &&
+                           ((L & 31) == 0) && ((I & 31) == 0);
+    if (all_moe_kq_wmma) {
+        bool any_moe = false;
+        for (const auto& bw : impl_->blocks) {
+            if (bw.spec.ffn != FfnKind::MOE) continue;
+            any_moe = true;
+            if (!(nc_kquant_wmma_qtype_ok(bw.moe.w1_qtype) && nc_kquant_wmma_qtype_ok(bw.moe.w2_qtype))) {
+                all_moe_kq_wmma = false;
+                break;
+            }
+        }
+        if (!any_moe) all_moe_kq_wmma = false;
+    }
+    const size_t inter_q8_rows = all_moe_kq_wmma ? std::min<size_t>((size_t)T, 16u) : (size_t)T;
     {
         void* p = nullptr;
         if (!hm((size_t)T * H * sizeof(uint16_t), p)) return false;
@@ -3938,7 +3955,9 @@ bool NcEngine::alloc_dyn_scratch(int T, int mode, std::string& err) {
     NC_DYN_DA(d_idx_w, __nv_bfloat16, (size_t)T * cfg_.dsa_n_heads);
     NC_DYN_DA(d_idx_scores, float, (size_t)std::min(T, GpuCtx::IDX_TILE) * (size_t)opts_.max_ctx);
     NC_DYN_DA(d_idx_topk, int32_t, (size_t)T * cfg_.dsa_topk);
-    const size_t max_split_slots = std::max<size_t>((size_t)T, 64u);
+    // MQA split scratch is used only for T <= 16; the largest split count is 32 at T <= 8,
+    // so T*n_splits is at most 8*32 = 256.  Allocating Tmax rows here wasted 254 MiB at T=16384.
+    const size_t max_split_slots = 256u;
     NC_DYN_DA(d_attn_split_o, float, max_split_slots * cfg_.n_heads * cfg_.head_dim);
     NC_DYN_DA(d_attn_split_ml, float, max_split_slots * cfg_.n_heads * 2);
     NC_DYN_DA(d_dense_inter, __nv_bfloat16, (size_t)T * cfg_.hidden_dim);
@@ -3961,8 +3980,8 @@ bool NcEngine::alloc_dyn_scratch(int T, int mode, std::string& err) {
     NC_DYN_DA(d_groups, GpuExpertGroup, (size_t)T * K);
     if (impl_->is_gguf) {
         NC_DYN_DA(d_moe_lat_q8, uint8_t, (size_t)T * nc_act_img_col_bytes(L));
-        NC_DYN_DA(d_moe_glat_q8, uint8_t, (size_t)T * K * nc_act_img_col_bytes(L));
-        NC_DYN_DA(d_moe_inter_q8, uint8_t, (size_t)T * K * nc_act_img_col_bytes(I));
+        NC_DYN_DA(d_moe_glat_q8, uint8_t, direct_gather_lat ? 0u : (size_t)T * K * nc_act_img_col_bytes(L));
+        NC_DYN_DA(d_moe_inter_q8, uint8_t, inter_q8_rows * K * nc_act_img_col_bytes(I));
     }
     NC_DYN_HA(h_topk_ids, int32_t, (size_t)T * K);
     NC_DYN_HA(h_topk_wts, float, (size_t)T * K);
