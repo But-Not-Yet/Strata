@@ -509,6 +509,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                 }
 
+                {
+                    std::string werr;
+                    if (!eng.prepare_for_prefill((int)ids.size() - reused, werr)) {
+                        std::printf("ERR %s\n", werr.c_str());
+                        std::fflush(stdout);
+                        eng.prof_request_end("serve");
+                        continue;
+                    }
+                }
                 eng.reset_stats();
                 int forwarded = 0;
                 for (size_t oi = 0; oi < ops.size(); ++oi) {
@@ -588,6 +597,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     ids.data(), (int)ids.size(), reused,
                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
+                {
+                    std::string werr;
+                    if (!eng.prepare_for_prefill(delta, werr)) {
+                        std::printf("ERR %s\n", werr.c_str());
+                        std::fflush(stdout);
+                        eng.prof_request_end("serve");
+                        continue;
+                    }
+                }
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
                 int off = 0;
@@ -654,6 +672,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
+            {
+                std::string werr;
+                if (!eng.prepare_for_decode(werr)) {
+                    std::printf("ERR %s\n", werr.c_str());
+                    std::fflush(stdout);
+                    eng.prof_request_end("serve");
+                    continue;
+                }
+            }
             eng.reset_stats();
             int gen_cnt = 0;
             const char* finish = "length";

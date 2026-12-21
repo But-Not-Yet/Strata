@@ -359,6 +359,11 @@ public:
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
 
+    // v18 dynamic workspace: keep the advertised prefill chunk while switching the
+    // internal scratch/expert-pool layout between decode and prefill profiles.
+    bool prepare_for_prefill(int new_tokens, std::string& err);
+    bool prepare_for_decode(std::string& err);
+
 private:
     bool capture_live_into(NcLiveSessionSnap& out, std::string& err);
     bool restore_live_from(const NcLiveSessionSnap& snap, std::string& err);
@@ -369,6 +374,11 @@ private:
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
                             std::string& err);
+    bool alloc_dyn_scratch(int Tmax, int mode, std::string& err);
+    void free_dyn_scratch();
+    void free_dyn_expert_pools();
+    bool alloc_dyn_expert_pools(std::string& err);
+    bool switch_dyn_workspace(bool prefill, std::string& err);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
