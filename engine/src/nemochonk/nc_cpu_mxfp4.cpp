@@ -569,6 +569,28 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 }
             }
         }
+    } else if (qt == NcQuantType::MXFP4_BLK) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 17u;
+            const float dw = 0.5f * e8m0_to_f32(p[0]);
+            int8_t q[32];
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = p[1 + j];
+                const uint32_t lo = byte & 15u;
+                const uint32_t hi = byte >> 4;
+                const int mlo = (int)((0xC8643210u >> ((lo & 7u) << 2)) & 0xFu);
+                const int mhi = (int)((0xC8643210u >> ((hi & 7u) << 2)) & 0xFu);
+                q[j]      = (int8_t)((lo & 8u) ? -mlo : mlo);
+                q[16 + j] = (int8_t)((hi & 8u) ? -mhi : mhi);
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int l = 0; l < 32; ++l) dot += (int)q[l] * (int)a.qs[l];
+                acc[m] += (dw * a.d) * (float)dot;
+            }
+        }
     } else if (qt == NcQuantType::Q2_K) {
         const int nsb = K >> 8;
         for (int sb = 0; sb < nsb; ++sb) {
@@ -910,6 +932,17 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
 
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (nc_cpu_has_avx512()) {
+        switch (qt) {
+            case NcQuantType::IQ2_XXS: nc_iq2xxs_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ2_XS:  nc_iq2xs_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ3_XXS: nc_iq3xxs_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::MXFP4_BLK: nc_mxfp4blk_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            default: break;
+        }
+    }
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
         switch (qt) {
@@ -1233,7 +1266,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             mxfp4_row_multi_tok(use_avx2_, row_p, row_s, x_ptrs + m0, mc, H, om + m0);
                         }
                         for (int m = 0; m < cnt; ++m) {
-                            inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
+                            inter_data()[static_cast<size_t>(ioff + m) * I + r] = om[m];
                         }
                     }
                 }
@@ -1245,14 +1278,15 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
                 }
                 float om[32];
+                const int kq_chunk = nc_cpu_has_avx512() ? 16 : 8;
                 for (int r = r0; r < r1; ++r) {
                     const uint8_t* row_p = grp.w1_packed + static_cast<size_t>(r) * rb;
-                    for (int m0 = 0; m0 < cnt; m0 += 8) {
-                        const int mc = std::min(8, cnt - m0);
+                    for (int m0 = 0; m0 < cnt; m0 += kq_chunk) {
+                        const int mc = std::min(kq_chunk, cnt - m0);
                         nc_kquant_row_multi_tok_cpu(grp.w1_qtype, row_p, act_ptrs + m0, mc, H, om + m0);
                     }
                     for (int m = 0; m < cnt; ++m) {
-                        inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
+                        inter_data()[static_cast<size_t>(ioff + m) * I + r] = om[m];
                     }
                 }
             } else {
@@ -1424,10 +1458,11 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
                 }
                 float om[32];
+                const int kq_chunk = nc_cpu_has_avx512() ? 16 : 8;
                 for (int r = r0; r < r1; ++r) {
                     const uint8_t* row_p = grp.w2_packed + static_cast<size_t>(r) * rb;
-                    for (int m0 = 0; m0 < cnt; m0 += 8) {
-                        const int mc = std::min(8, cnt - m0);
+                    for (int m0 = 0; m0 < cnt; m0 += kq_chunk) {
+                        const int mc = std::min(kq_chunk, cnt - m0);
                         nc_kquant_row_multi_tok_cpu(grp.w2_qtype, row_p, act_ptrs + m0, mc, I, om + m0);
                     }
                     for (int m = 0; m < cnt; ++m) {

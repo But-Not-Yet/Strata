@@ -1945,7 +1945,8 @@ struct NcEngine::Impl {
             m.eb = eb;
             m.eb.raw_w1 = (size_t)I * nc_qtype_row_bytes(q1, L);
             m.eb.raw_w2 = (size_t)L * nc_qtype_row_bytes(q2, I);
-        } else if (nc_qtype_is_kquant(q1) && nc_qtype_is_kquant(q2)) {
+        } else if ((nc_qtype_is_kquant(q1) || q1 == NcQuantType::MXFP4_BLK) &&
+                   (nc_qtype_is_kquant(q2) || q2 == NcQuantType::MXFP4_BLK)) {
             m.is_kquant = true;
             m.w1_qtype  = q1;
             m.w2_qtype  = q2;
@@ -2754,7 +2755,10 @@ struct NcEngine::Impl {
             // measured 1439 vs 1078.  Keep WMMA for prefill-sized batches, scalar for small verify windows.
             const bool hip_wmma_g32_req = nc_hip_wmma_grouped32_enabled();
             const bool hip_wmma_g64_req = nc_hip_wmma_grouped64_enabled();
-            const bool hip_wmma_g = nc_hip_wmma_grouped_enabled() && T >= 16 && (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
+            const bool kq_wmma_shape = m.is_kquant && (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0 &&
+                                       nc_kquant_wmma_qtype_ok(m.w1_qtype) && nc_kquant_wmma_qtype_ok(m.w2_qtype);
+            const bool hip_wmma_g = nc_hip_wmma_grouped_enabled() && T >= 16 && (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0 &&
+                                    !m.slices.empty() && (m.slices[0].fmt == ExpertFmt::MXFP4 || kq_wmma_shape);
             const bool hip_wmma_g32 = hip_wmma_g && hip_wmma_g32_req;
             const bool hip_wmma_g64 = hip_wmma_g && hip_wmma_g64_req;
             const size_t hip_wmma_cap = hip_wmma_g64 ? 64 : (hip_wmma_g32 ? 32 : 16);
@@ -2787,9 +2791,19 @@ struct NcEngine::Impl {
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
-                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
+                (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
+                (nc_tc_ok(g.sm_version) || m.is_kquant) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+            const char* pcf_env = std::getenv("STRATA_PREFILL_CPU_FRAC");
+            const double pcf = pcf_env ? std::clamp(std::atof(pcf_env), 0.0, 1.0) : 0.0;
+            const bool split_cold_cpu = use_pcie_cold && T >= 32 && pcf > 0.0;
+            size_t total_cold_toks = 0;
+            if (split_cold_cpu) {
+                for (int e = 0; e < E; ++e) total_cold_toks += cpu_buckets[(size_t)e].size();
+            }
+            const size_t cpu_cold_target = (size_t)std::llround(pcf * (double)total_cold_toks);
+            size_t cpu_cold_taken = 0;
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -2835,7 +2849,17 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    const bool cold_fmt_ok = (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT);
+                    bool route_cpu_pool = false;
+                    if (use_pcie_cold && cold_fmt_ok) {
+                        if (split_cold_cpu && cpu_cold_taken < cpu_cold_target) {
+                            route_cpu_pool = true;
+                            cpu_cold_taken += cb.size();
+                        }
+                    } else {
+                        route_cpu_pool = true;
+                    }
+                    if (use_pcie_cold && cold_fmt_ok && !route_cpu_pool) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
                         // CPU expert groups evaluate up to 32 tokens per weight pass (CpuExpertGroup holds 32).
@@ -3067,7 +3091,9 @@ struct NcEngine::Impl {
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
             const bool hip_wmma_cold = nc_hip_wmma_grouped_enabled() && T >= 16 && (L & 31) == 0 && (I & 31) == 0 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u)
+            const bool kq_wmma_cold = m.is_kquant && nc_hip_wmma_grouped_enabled() && T >= 16 && (L & 31) == 0 && (I & 31) == 0 &&
+                                      nc_kquant_wmma_qtype_ok(m.w1_qtype) && nc_kquant_wmma_qtype_ok(m.w2_qtype);
+            const size_t max_cg = m.is_kquant ? (kq_wmma_cold ? 64u : ((L > 1024) ? 4u : 8u))
                                               : (mxfp4_tc_shape ? (nc_hip_wmma_grouped_enabled() ? ((hip_wmma_cold && nc_hip_wmma_grouped64_enabled()) ? 64u : ((hip_wmma_cold && nc_hip_wmma_grouped32_enabled()) ? 32u : 16u)) : 64u) : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
@@ -4706,12 +4732,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         const char* pcie_cold_env = std::getenv("STRATA_PCIE_COLD_PREFILL");
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
+        const char* cold_min_env = std::getenv("STRATA_PCIE_COLD_MIN_T");
+        const int cold_min_override = cold_min_env ? std::atoi(cold_min_env) : -1;
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        if (Tmax >= 32 && (nc_tc_ok(g.sm_version) || impl_->kquant_expert_count > 0) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
-                cold_min_t = 32;
+                cold_min_t = (impl_->kquant_expert_count > 0 && !nc_tc_ok(g.sm_version)) ? 1 : 32;
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
                 // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
                 // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
@@ -4760,6 +4788,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (h_pr) cudaFreeHost(h_pr);
             }
         }
+        if (enable_cold_stage && cold_min_override >= 0) cold_min_t = cold_min_override;
         if (enable_cold_stage) {
             const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;

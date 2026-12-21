@@ -8,6 +8,7 @@
 // rows reuses the de-interleaved activations across the whole tile and across all grouped tokens (1..32; counts
 // above 8 are split into 8-token panels).
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_iq_tables.hpp"
 
 #include <bit>
 #include <cmath>
@@ -462,6 +463,334 @@ void nc_clamped_relu2_avx512_impl(const float* src, float* dst, int n, float cla
         _mm512_storeu_ps(dst + i, out);
     }
     for (; i < n; ++i) dst[i] = clamped_relu2_scalar_512_fallback(src[i], clamp_scale);
+}
+
+namespace {
+
+inline float nc_iq_h2f(uint16_t h) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+}
+inline uint16_t nc_iq_u16(const uint8_t* p) noexcept {
+    uint16_t v; std::memcpy(&v, p, 2); return v;
+}
+inline uint32_t nc_iq_u32(const uint8_t* p) noexcept {
+    uint32_t v; std::memcpy(&v, p, 4); return v;
+}
+
+struct NcSign8Table { uint64_t v[256]; };
+constexpr NcSign8Table make_nc_sign8() noexcept {
+    NcSign8Table t{};
+    for (int m = 0; m < 256; ++m) {
+        uint64_t v = 0x0101010101010101ULL;
+        for (int j = 0; j < 8; ++j)
+            if (m & (1 << j)) v = (v & ~((uint64_t)0xFFu << (8 * j))) | ((uint64_t)0xFFu << (8 * j));
+        t.v[m] = v;
+    }
+    return t;
+}
+constexpr NcSign8Table g_nc_sign8 = make_nc_sign8();
+
+struct NcSignCodeTable { uint64_t v[128]; };
+constexpr NcSignCodeTable make_nc_sign_code() noexcept {
+    NcSignCodeTable t{};
+    for (int c = 0; c < 128; ++c) t.v[c] = g_nc_sign8.v[iq::ksigns_iq2xs[c]];
+    return t;
+}
+constexpr NcSignCodeTable g_nc_sign_code = make_nc_sign_code();
+
+inline int nc_hsum8_epi32(__m256i v) noexcept {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+inline void nc_hsum8_epi32_halves(__m256i v, int& lo, int& hi) noexcept {
+    __m128i a = _mm256_castsi256_si128(v);
+    __m128i b = _mm256_extracti128_si256(v, 1);
+    a = _mm_hadd_epi32(a, a); a = _mm_hadd_epi32(a, a);
+    b = _mm_hadd_epi32(b, b); b = _mm_hadd_epi32(b, b);
+    lo = _mm_cvtsi128_si32(a);
+    hi = _mm_cvtsi128_si32(b);
+}
+
+}  // namespace
+
+inline __m512i nc_join256(__m256i lo, __m256i hi) noexcept {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+inline __m512i nc_apply_sign512(__m512i act, __m512i sgn) noexcept {
+    const __mmask64 neg = _mm512_movepi8_mask(sgn);
+    return _mm512_mask_sub_epi8(act, neg, _mm512_setzero_si512(), act);
+}
+inline int nc_hsum4_epi32(__m128i v) noexcept {
+    v = _mm_hadd_epi32(v, v);
+    v = _mm_hadd_epi32(v, v);
+    return _mm_cvtsi128_si32(v);
+}
+inline void nc_hsum8_pair512(__m512i v, int& lo, int& hi) noexcept {
+    lo = nc_hsum8_epi32(_mm512_castsi512_si256(v));
+    hi = nc_hsum8_epi32(_mm512_extracti64x4_epi64(v, 1));
+}
+inline float nc_hsum16_ps(__m512 v) noexcept {
+    __m256 lo = _mm512_castps512_ps256(v);
+    __m256 hi = _mm512_extractf32x8_ps(v, 1);
+    __m256 s = _mm256_add_ps(lo, hi);
+    __m128 a = _mm256_castps256_ps128(s);
+    __m128 b = _mm256_extractf128_ps(s, 1);
+    __m128 t = _mm_add_ps(a, b);
+    t = _mm_hadd_ps(t, t);
+    t = _mm_hadd_ps(t, t);
+    return _mm_cvtss_f32(t);
+}
+inline __m512 nc_scale2x8(float s_lo, float s_hi) noexcept {
+    return _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(s_lo)), _mm256_set1_ps(s_hi), 1);
+}
+inline void nc_hsum4x4_512(__m512i v, int d[4]) noexcept {
+    __m128i l0 = _mm512_castsi512_si128(v);
+    __m128i l1 = _mm512_extracti32x4_epi32(v, 1);
+    __m128i l2 = _mm512_extracti32x4_epi32(v, 2);
+    __m128i l3 = _mm512_extracti32x4_epi32(v, 3);
+    d[0] = nc_hsum4_epi32(l0);
+    d[1] = nc_hsum4_epi32(l1);
+    d[2] = nc_hsum4_epi32(l2);
+    d[3] = nc_hsum4_epi32(l3);
+}
+
+void nc_iq2xxs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                         int cnt, int K, float* out_m) noexcept {
+    const int nc = cnt > 16 ? 16 : cnt;
+    __m512 facc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) facc[i] = _mm512_setzero_ps();
+    const int nsb = K >> 8;
+    const __m512i ones = _mm512_set1_epi16(1);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t)sb * 66u;
+        const float d = nc_iq_h2f(nc_iq_u16(p));
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint8_t* q0 = p + 2u + (size_t)ib * 8u;
+            const uint8_t* q1 = q0 + 8u;
+            const uint32_t a0 = nc_iq_u32(q0), b0 = nc_iq_u32(q0 + 4);
+            const uint32_t a1 = nc_iq_u32(q1), b1 = nc_iq_u32(q1 + 4);
+            const uint64_t g0 = iq::iq2xxs_grid[a0 & 0xFFu];
+            const uint64_t g1 = iq::iq2xxs_grid[(a0 >> 8) & 0xFFu];
+            const uint64_t g2 = iq::iq2xxs_grid[(a0 >> 16) & 0xFFu];
+            const uint64_t g3 = iq::iq2xxs_grid[a0 >> 24];
+            const uint64_t g4 = iq::iq2xxs_grid[a1 & 0xFFu];
+            const uint64_t g5 = iq::iq2xxs_grid[(a1 >> 8) & 0xFFu];
+            const uint64_t g6 = iq::iq2xxs_grid[(a1 >> 16) & 0xFFu];
+            const uint64_t g7 = iq::iq2xxs_grid[a1 >> 24];
+            const __m512i mag = _mm512_set_epi64(
+                (long long)g7, (long long)g6, (long long)g5, (long long)g4,
+                (long long)g3, (long long)g2, (long long)g1, (long long)g0);
+            const __m512i sgn = _mm512_set_epi64(
+                (long long)g_nc_sign_code.v[(b1 >> 21) & 127u], (long long)g_nc_sign_code.v[(b1 >> 14) & 127u],
+                (long long)g_nc_sign_code.v[(b1 >> 7) & 127u], (long long)g_nc_sign_code.v[b1 & 127u],
+                (long long)g_nc_sign_code.v[(b0 >> 21) & 127u], (long long)g_nc_sign_code.v[(b0 >> 14) & 127u],
+                (long long)g_nc_sign_code.v[(b0 >> 7) & 127u], (long long)g_nc_sign_code.v[b0 & 127u]);
+            const float db0 = d * (0.5f + (float)(b0 >> 28)) * 0.25f;
+            const float db1 = d * (0.5f + (float)(b1 >> 28)) * 0.25f;
+            const int abase = (sb << 3) + ib;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) if (m < nc) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + abase;
+                const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a->qs));
+                const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((a + 1)->qs));
+                const __m512i av = nc_join256(av0, av1);
+                const __m512i sv = nc_apply_sign512(av, sgn);
+                #if defined(__AVX512VNNI__)
+                const __m512i pr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), mag, sv);
+                #else
+                __m512i pr = _mm512_maddubs_epi16(mag, sv);
+                pr = _mm512_madd_epi16(pr, ones);
+                #endif
+                facc[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pr),
+                                          nc_scale2x8(db0 * a->d, db1 * (a + 1)->d), facc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) if (m < nc) out_m[m] = nc_hsum16_ps(facc[m]);
+}
+
+void nc_iq2xs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                        int cnt, int K, float* out_m) noexcept {
+    const int nc = cnt > 16 ? 16 : cnt;
+    __m512 facc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) facc[i] = _mm512_setzero_ps();
+    const int nsb = K >> 8;
+    const __m512i ones = _mm512_set1_epi16(1);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t)sb * 74u;
+        const float d = nc_iq_h2f(nc_iq_u16(p));
+        const uint8_t* qs = p + 2;
+        const uint8_t* sc = p + 66;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint16_t h0 = nc_iq_u16(qs + (size_t)(ib * 4 + 0) * 2u);
+            const uint16_t h1 = nc_iq_u16(qs + (size_t)(ib * 4 + 1) * 2u);
+            const uint16_t h2 = nc_iq_u16(qs + (size_t)(ib * 4 + 2) * 2u);
+            const uint16_t h3 = nc_iq_u16(qs + (size_t)(ib * 4 + 3) * 2u);
+            const uint16_t h4 = nc_iq_u16(qs + (size_t)((ib + 1) * 4 + 0) * 2u);
+            const uint16_t h5 = nc_iq_u16(qs + (size_t)((ib + 1) * 4 + 1) * 2u);
+            const uint16_t h6 = nc_iq_u16(qs + (size_t)((ib + 1) * 4 + 2) * 2u);
+            const uint16_t h7 = nc_iq_u16(qs + (size_t)((ib + 1) * 4 + 3) * 2u);
+            const uint64_t g0 = iq::iq2xs_grid[h0 & 511u];
+            const uint64_t g1 = iq::iq2xs_grid[h1 & 511u];
+            const uint64_t g2 = iq::iq2xs_grid[h2 & 511u];
+            const uint64_t g3 = iq::iq2xs_grid[h3 & 511u];
+            const uint64_t g4 = iq::iq2xs_grid[h4 & 511u];
+            const uint64_t g5 = iq::iq2xs_grid[h5 & 511u];
+            const uint64_t g6 = iq::iq2xs_grid[h6 & 511u];
+            const uint64_t g7 = iq::iq2xs_grid[h7 & 511u];
+            const __m512i mag = _mm512_set_epi64(
+                (long long)g7, (long long)g6, (long long)g5, (long long)g4,
+                (long long)g3, (long long)g2, (long long)g1, (long long)g0);
+            const __m512i sgn = _mm512_set_epi64(
+                (long long)g_nc_sign_code.v[h7 >> 9], (long long)g_nc_sign_code.v[h6 >> 9],
+                (long long)g_nc_sign_code.v[h5 >> 9], (long long)g_nc_sign_code.v[h4 >> 9],
+                (long long)g_nc_sign_code.v[h3 >> 9], (long long)g_nc_sign_code.v[h2 >> 9],
+                (long long)g_nc_sign_code.v[h1 >> 9], (long long)g_nc_sign_code.v[h0 >> 9]);
+            const uint8_t sc0 = sc[ib], sc1 = sc[ib + 1];
+            const float db00 = d * (0.5f + (float)(sc0 & 15u)) * 0.25f;
+            const float db01 = d * (0.5f + (float)(sc0 >> 4)) * 0.25f;
+            const float db10 = d * (0.5f + (float)(sc1 & 15u)) * 0.25f;
+            const float db11 = d * (0.5f + (float)(sc1 >> 4)) * 0.25f;
+            const int abase = (sb << 3) + ib;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) if (m < nc) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + abase;
+                const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a->qs));
+                const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((a + 1)->qs));
+                const __m512i av = nc_join256(av0, av1);
+                const __m512i sv = nc_apply_sign512(av, sgn);
+                #if defined(__AVX512VNNI__)
+                const __m512i pr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), mag, sv);
+                #else
+                __m512i pr = _mm512_maddubs_epi16(mag, sv);
+                pr = _mm512_madd_epi16(pr, ones);
+                #endif
+                const float s0 = db00 * a->d, s1 = db01 * a->d;
+                const float s2 = db10 * (a + 1)->d, s3 = db11 * (a + 1)->d;
+                const __m512 scv = _mm512_set_ps(s3, s3, s3, s3, s2, s2, s2, s2,
+                                                 s1, s1, s1, s1, s0, s0, s0, s0);
+                facc[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pr), scv, facc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) if (m < nc) out_m[m] = nc_hsum16_ps(facc[m]);
+}
+
+void nc_iq3xxs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                         int cnt, int K, float* out_m) noexcept {
+    const int nc = cnt > 16 ? 16 : cnt;
+    __m512 facc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) facc[i] = _mm512_setzero_ps();
+    const int nsb = K >> 8;
+    const __m512i ones = _mm512_set1_epi16(1);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t)sb * 98u;
+        const float d = nc_iq_h2f(nc_iq_u16(p));
+        const uint8_t* qs = p + 2;
+        const uint8_t* sc = p + 66;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint32_t aux0 = nc_iq_u32(sc + ib * 4);
+            const uint32_t aux1 = nc_iq_u32(sc + (ib + 1) * 4);
+            const uint8_t* qa = qs + (size_t)ib * 8u;
+            const uint8_t* qb = qa + 8u;
+            const uint64_t l0 = (uint64_t)iq::iq3xxs_grid[qa[0]] | ((uint64_t)iq::iq3xxs_grid[qa[1]] << 32);
+            const uint64_t l1 = (uint64_t)iq::iq3xxs_grid[qa[2]] | ((uint64_t)iq::iq3xxs_grid[qa[3]] << 32);
+            const uint64_t l2 = (uint64_t)iq::iq3xxs_grid[qa[4]] | ((uint64_t)iq::iq3xxs_grid[qa[5]] << 32);
+            const uint64_t l3 = (uint64_t)iq::iq3xxs_grid[qa[6]] | ((uint64_t)iq::iq3xxs_grid[qa[7]] << 32);
+            const uint64_t l4 = (uint64_t)iq::iq3xxs_grid[qb[0]] | ((uint64_t)iq::iq3xxs_grid[qb[1]] << 32);
+            const uint64_t l5 = (uint64_t)iq::iq3xxs_grid[qb[2]] | ((uint64_t)iq::iq3xxs_grid[qb[3]] << 32);
+            const uint64_t l6 = (uint64_t)iq::iq3xxs_grid[qb[4]] | ((uint64_t)iq::iq3xxs_grid[qb[5]] << 32);
+            const uint64_t l7 = (uint64_t)iq::iq3xxs_grid[qb[6]] | ((uint64_t)iq::iq3xxs_grid[qb[7]] << 32);
+            const __m512i mag = _mm512_set_epi64(
+                (long long)l7, (long long)l6, (long long)l5, (long long)l4,
+                (long long)l3, (long long)l2, (long long)l1, (long long)l0);
+            const __m512i sgn = _mm512_set_epi64(
+                (long long)g_nc_sign_code.v[(aux1 >> 21) & 127u], (long long)g_nc_sign_code.v[(aux1 >> 14) & 127u],
+                (long long)g_nc_sign_code.v[(aux1 >> 7) & 127u], (long long)g_nc_sign_code.v[aux1 & 127u],
+                (long long)g_nc_sign_code.v[(aux0 >> 21) & 127u], (long long)g_nc_sign_code.v[(aux0 >> 14) & 127u],
+                (long long)g_nc_sign_code.v[(aux0 >> 7) & 127u], (long long)g_nc_sign_code.v[aux0 & 127u]);
+            const float db0 = d * (0.5f + (float)(aux0 >> 28)) * 0.5f;
+            const float db1 = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
+            const int abase = (sb << 3) + ib;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) if (m < nc) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + abase;
+                const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a->qs));
+                const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((a + 1)->qs));
+                const __m512i av = nc_join256(av0, av1);
+                const __m512i sv = nc_apply_sign512(av, sgn);
+                #if defined(__AVX512VNNI__)
+                const __m512i pr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), mag, sv);
+                #else
+                __m512i pr = _mm512_maddubs_epi16(mag, sv);
+                pr = _mm512_madd_epi16(pr, ones);
+                #endif
+                facc[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pr),
+                                          nc_scale2x8(db0 * a->d, db1 * (a + 1)->d), facc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) if (m < nc) out_m[m] = nc_hsum16_ps(facc[m]);
+}
+
+void nc_mxfp4blk_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                           int cnt, int K, float* out_m) noexcept {
+    const int nc = cnt > 16 ? 16 : cnt;
+    __m512 facc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) facc[i] = _mm512_setzero_ps();
+    const int nb = K >> 5;
+    const __m128i lut16 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i m8 = _mm_set1_epi8(8);
+    const __m128i one = _mm_set1_epi8(1);
+    const __m512i ones = _mm512_set1_epi16(1);
+    for (int b = 0; b < nb; b += 2) {
+        const uint8_t* p0 = row + (size_t)b * 17u;
+        const uint8_t* p1 = p0 + 17u;
+        const __m128i n0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 1));
+        const __m128i n1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 1));
+        const __m128i lo0 = _mm_and_si128(n0, m0f), hi0 = _mm_and_si128(_mm_srli_epi16(n0, 4), m0f);
+        const __m128i lo1 = _mm_and_si128(n1, m0f), hi1 = _mm_and_si128(_mm_srli_epi16(n1, 4), m0f);
+        const __m256i mag_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(lut16, lo0)), _mm_shuffle_epi8(lut16, hi0), 1);
+        const __m256i mag_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(lut16, lo1)), _mm_shuffle_epi8(lut16, hi1), 1);
+        const __m128i sg0lo = _mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(lo0, m8), m8), one);
+        const __m128i sg0hi = _mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(hi0, m8), m8), one);
+        const __m128i sg1lo = _mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(lo1, m8), m8), one);
+        const __m128i sg1hi = _mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(hi1, m8), m8), one);
+        const __m256i sgn_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(sg0lo), sg0hi, 1);
+        const __m256i sgn_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(sg1lo), sg1hi, 1);
+        const __m512i mag = nc_join256(mag_lo, mag_hi);
+        const __m512i sgn = nc_join256(sgn_lo, sgn_hi);
+        const float w0 = 0.5f * g_e8m0_table.v[p0[0]];
+        const float w1 = 0.5f * g_e8m0_table.v[p1[0]];
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) if (m < nc) {
+            const NcCpuActQ8_1* a = act_ptrs[m] + b;
+            const __m256i av0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a->qs));
+            const __m256i av1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((a + 1)->qs));
+            const __m512i av = nc_join256(av0, av1);
+            const __m512i sv = nc_apply_sign512(av, sgn);
+            #if defined(__AVX512VNNI__)
+            const __m512i pr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), mag, sv);
+            #else
+            __m512i pr = _mm512_maddubs_epi16(mag, sv);
+            pr = _mm512_madd_epi16(pr, ones);
+            #endif
+            facc[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(pr),
+                                      nc_scale2x8(w0 * a->d, w1 * (a + 1)->d), facc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) if (m < nc) out_m[m] = nc_hsum16_ps(facc[m]);
 }
 
 }  // namespace strata::nemochonk

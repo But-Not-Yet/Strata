@@ -13,6 +13,7 @@
 #include <limits>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <functional>
 #include <random>
 #include <set>
@@ -655,6 +656,10 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 std::memcpy(p + 80, &d, 2);
                 std::memcpy(p + 82, &dm, 2);
             }
+        } else if (qt == NcQuantType::MXFP4_BLK) {
+            for (int b = 0; b < K / 32; ++b) {
+                row[(size_t)b * 17u] = 127;   // UE8M0 = 1.0
+            }
         }
     }
 }
@@ -665,12 +670,12 @@ static bool test_kquant_cuda_and_cpu_parity() {
     cublasHandle_t cublas = nullptr;
     cublasCreate(&cublas);
 
-    const NcQuantType qts[19] = {
+    const NcQuantType qts[20] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
         NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1,
         NcQuantType::Q2_K, NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ2_S,
         NcQuantType::IQ3_XXS, NcQuantType::IQ3_S, NcQuantType::IQ4_NL, NcQuantType::IQ4_XS,
-        NcQuantType::IQ1_S, NcQuantType::IQ1_M
+        NcQuantType::IQ1_S, NcQuantType::IQ1_M, NcQuantType::MXFP4_BLK
     };
     const int N = 128, K = 768;
     const int M_list[4] = {1, 4, 6, 16};
@@ -698,13 +703,43 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaMalloc(&d_deq, ((size_t)N * K + 16 * (K + N)) * 4);
         cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(K));
 
+        // CPU single-row diagnostic: nc_kquant_row_multi_tok_cpu vs host dequant dot
+        {
+            std::vector<float> xf(K);
+            for (int k = 0; k < K; ++k) xf[k] = dist(rng);
+            std::vector<NcCpuActQ8_1> xq(K / 32);
+            nc_quant_f32_to_q8_1_cpu(xf.data(), xq.data(), K);
+            const NcCpuActQ8_1* xp = xq.data();
+            float cd = 0.0f;
+            nc_kquant_row_multi_tok_cpu(qt, h_w.data(), &xp, 1, K, &cd);
+            double refd = 0.0, na = 0.0, nb = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const NcCpuActQ8_1& bb = xq[k >> 5];
+                double av = (double)bb.d * (double)bb.qs[k & 31];
+                double wv = (double)w_f32[k];
+                refd += av * wv; na += av * av; nb += wv * wv;
+            }
+            double cc = (double)cd / (std::sqrt(na * nb) + 1e-12);
+            double qd = 0.0, qn = 0.0, xn = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const NcCpuActQ8_1& bq = xq[k >> 5];
+                double av = (double)bq.d * (double)bq.qs[k & 31];
+                qd += av * (double)xf[k]; qn += av * av; xn += (double)xf[k] * xf[k];
+            }
+            std::printf("[DIAG] %-8s cpu_row cos=%.7f qcos=%.7f\n", nc_qtype_name(qt), cc,
+                        qd / (std::sqrt(qn * xn) + 1e-12));
+        }
+
         NcLinearWeight lw;
         lw.qtype = qt; lw.raw = d_w; lw.N = N; lw.K = K;
 
         double min_cos = 1.0;
         for (int M : M_list) {
-            if (M > 6 && qt != NcQuantType::Q4_K && qt != NcQuantType::Q6_K &&
-                qt != NcQuantType::Q5_K && qt != NcQuantType::Q3_K && qt != NcQuantType::Q8_0) continue;
+            const bool deq_path = qt == NcQuantType::Q4_K || qt == NcQuantType::Q6_K ||
+                qt == NcQuantType::Q5_K || qt == NcQuantType::Q3_K || qt == NcQuantType::Q8_0 ||
+                qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ3_XXS ||
+                qt == NcQuantType::MXFP4_BLK;
+            if (M > 6 && !deq_path) continue;
             std::vector<uint16_t> h_a((size_t)M * K);
             std::vector<float> a_f32((size_t)M * K);
             for (int i = 0; i < M * K; ++i) {
@@ -809,6 +844,76 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaDeviceSynchronize();
         std::vector<float> gpu_bat(L);
         cudaMemcpy(gpu_bat.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost);
+
+        // Independent exact-float reference for the MoE pipeline (dequantized weights, float activations,
+        // same clamped relu2), to see whether CPU pool or GPU kernels deviates.
+        {
+            std::vector<float> w1f((size_t)I * L), w2f((size_t)L * I);
+            const size_t rbL = nc_qtype_row_bytes(qt, L), rbI = nc_qtype_row_bytes(qt, I);
+            for (int n = 0; n < I; ++n) nc_dq::dequant_row_f32(qt, hw1.data() + (size_t)n * rbL, w1f.data() + (size_t)n * L, L);
+            for (int n = 0; n < L; ++n) nc_dq::dequant_row_f32(qt, hw2.data() + (size_t)n * rbI, w2f.data() + (size_t)n * I, I);
+            std::vector<float> refm((size_t)T * L, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                std::vector<float> hid(I);
+                for (int i = 0; i < I; ++i) {
+                    double s = 0.0;
+                    for (int k = 0; k < L; ++k) s += (double)h_lat_f32[(size_t)t * L + k] * (double)w1f[(size_t)i * L + k];
+                    float x = (float)s;
+                    float c = 0.0f;
+                    if (x > 0.0f) { c = 16.0f * std::tanh(x / 16.0f); c = c * c; }
+                    hid[i] = c;
+                }
+                for (int l = 0; l < L; ++l) {
+                    double s = 0.0;
+                    for (int i = 0; i < I; ++i) s += (double)hid[i] * (double)w2f[(size_t)l * I + i];
+                    refm[(size_t)t * L + l] = cg.weight[t] * (float)s;
+                }
+            }
+            auto cosv = [](const float* a, const float* b, int n) {
+                double d = 0, x = 0, y = 0;
+                for (int i = 0; i < n; ++i) { d += (double)a[i] * b[i]; x += (double)a[i] * a[i]; y += (double)b[i] * b[i]; }
+                return d / (std::sqrt(x * y) + 1e-12);
+            };
+            std::vector<float> cpu1((size_t)T * L, 0.0f), cpu4b((size_t)T * L, 0.0f);
+            {
+                CpuMxfp4Pool p1(1);
+                p1.run_groups(&cg, 1, h_lat_f32.data(), cpu1.data(), T, L, I, 16.0f);
+            }
+            {
+                CpuMxfp4Pool p4b(4);
+                p4b.run_groups(&cg, 1, h_lat_f32.data(), cpu4b.data(), T, L, I, 16.0f);
+            }
+            double c1g = 0.0;
+            {
+                CpuExpertGroup cg1;
+                cg1.fmt = ExpertFmt::KQUANT; cg1.w1_qtype = qt; cg1.w2_qtype = qt;
+                cg1.w1_packed = hw1.data(); cg1.w2_packed = hw2.data();
+                cg1.count = 1; cg1.token_idx[0] = 0; cg1.weight[0] = cg.weight[0];
+                std::vector<float> o1(L, 0.0f);
+                CpuMxfp4Pool p1c(1);
+                p1c.run_groups(&cg1, 1, h_lat_f32.data(), o1.data(), 1, L, I, 16.0f);
+                c1g = cosv(o1.data(), refm.data(), L);
+            }
+            double row5 = 0.0;
+            {
+                const int nblk = K / 32;
+                std::vector<float> xf(K);
+                for (int k = 0; k < K; ++k) xf[k] = dist(rng);
+                NcCpuActQ8_1 xq[32];
+                nc_quant_f32_to_q8_1_cpu(xf.data(), xq, K);
+                const NcCpuActQ8_1* p5[5] = { xq, xq, xq, xq, xq };
+                const NcCpuActQ8_1* p1[1] = { xq };
+                float o5[5] = {}, o1v = 0.0f;
+                nc_kquant_row_multi_tok_cpu(qt, h_w.data(), p5, 5, K, o5);
+                nc_kquant_row_multi_tok_cpu(qt, h_w.data(), p1, 1, K, &o1v);
+                for (int m = 0; m < 5; ++m) row5 = std::max(row5, (double)std::abs(o5[m] - o1v));
+                (void)nblk;
+            }
+            std::printf("[REF] %-8s cpu_cnt5=%.5f cpu_cnt1=%.5f cpu1=%.5f row5diff=%.2e gpu_bat=%.5f gpu_grp=%.5f\n",
+                        nc_qtype_name(qt), cosv(cpu_out.data(), refm.data(), T * L), c1g,
+                        cosv(cpu1.data(), refm.data(), T * L), row5,
+                        cosv(gpu_bat.data(), refm.data(), L), cosv(gpu_grp.data(), refm.data(), T * L));
+        }
 
         double dg = 0, na = 0, nb = 0, db = 0, na0 = 0, nb0 = 0;
         for (int i = 0; i < T * L; ++i) {
@@ -2971,8 +3076,51 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
-int main() {
+static bool bench_cpu_iq() {
+    const NcQuantType qts[4] = {NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ3_XXS, NcQuantType::MXFP4_BLK};
+    const int Ks[2] = {768, 4096};
+    for (NcQuantType qt : qts) {
+        for (int K : Ks) {
+            const size_t rb = nc_qtype_row_bytes(qt, K);
+            std::vector<uint8_t> row(rb, 0x7F);
+            std::vector<NcCpuActQ8_1> acts(16 * (K / 32));
+            for (int m = 0; m < 16; ++m) {
+                for (int b = 0; b < K / 32; ++b) {
+                    NcCpuActQ8_1& a = acts[(size_t)m * (K / 32) + b];
+                    a.d = 0.01f; a.s = 0.0f;
+                    for (int j = 0; j < 32; ++j) a.qs[j] = (int8_t)((j * 7 + m) % 17 - 8);
+                }
+            }
+            for (int cnt : {1, 8, 16}) {
+                const NcCpuActQ8_1* ptrs[16];
+                for (int m = 0; m < cnt; ++m) ptrs[m] = acts.data() + (size_t)m * (K / 32);
+                float out[16] = {};
+                const int iters = (K == 768 ? 20000 : 4000);
+                // warm
+                for (int i = 0; i < 100; ++i) nc_kquant_row_multi_tok_cpu(qt, row.data(), ptrs, cnt, K, out);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) nc_kquant_row_multi_tok_cpu(qt, row.data(), ptrs, cnt, K, out);
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
+                std::printf("[BENCHCPU] %-9s K=%4d cnt=%d  %.1f ns/row  %.2f GB/s(row)  %.2f GMAC/s(row,cnt)\n",
+                            nc_qtype_name(qt), K, cnt, ns, (double)rb / ns, (double)K * cnt / ns);
+            }
+        }
+    }
+    return true;
+}
+
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::strcmp(argv[1], "benchcpu") == 0) {
+        bench_cpu_iq();
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "kq") == 0) {
+        const bool ok = test_kquant_cuda_and_cpu_parity();
+        std::printf("KQ TEST: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();

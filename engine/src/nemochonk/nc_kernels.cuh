@@ -351,6 +351,7 @@ struct GpuExpertGroup {
 
 // HIP (gfx11/gfx12) f16 WMMA experiments: env-gated in nc_kernels.cu (NC_HIP_WMMA_GROUPED, NC_HIP_WMMA_GROUPED32, NC_HIP_WMMA_GROUPED64, NC_HIP_DSA_WMMA).
 bool nc_hip_wmma_grouped_enabled();
+bool nc_kquant_wmma_qtype_ok(NcQuantType qt);
 bool nc_hip_wmma_grouped32_enabled();
 bool nc_hip_wmma_grouped64_enabled();
 bool nc_hip_dsa_wmma_enabled();

@@ -220,6 +220,14 @@ void nc_mxfp4_deinterleave_rows_avx512_impl(const float* src, size_t src_stride,
 void nc_mxfp4_deinterleave_cols_inplace_avx512_impl(float* base, size_t row_stride,
                                                     int rows, int cols) noexcept;
 void nc_clamped_relu2_avx512_impl(const float* src, float* dst, int n, float clamp_scale) noexcept;
+void nc_iq2xxs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                         int cnt, int K, float* out_m) noexcept;
+void nc_iq2xs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                        int cnt, int K, float* out_m) noexcept;
+void nc_iq3xxs_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                         int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4blk_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                           int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
