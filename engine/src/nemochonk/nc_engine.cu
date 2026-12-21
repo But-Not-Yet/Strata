@@ -2050,6 +2050,8 @@ struct NcEngine::Impl {
         std::vector<bool> in_peer((size_t)E, false);
         m.expert_to_slot.assign((size_t)E, -1);
         m.peer_expert_to_slot.assign((size_t)E, -1);
+        m.promo_in_flight = false;
+        m.promo_count = 0;
         nc_assign_vram_peer_slots(exp_order, m.vram_slots, m.peer_vram_slots, hot_counts != nullptr,
                                   m.expert_to_slot, m.slot_to_expert, m.slot_last_use,
                                   m.peer_expert_to_slot, m.peer_slot_to_expert, in_vram, in_peer);
@@ -2462,6 +2464,11 @@ struct NcEngine::Impl {
             for (int pi = 0; pi < m.promo_count; ++pi) {
                 int c = m.promo_cands[pi];
                 int sl = m.promo_slots[pi];
+                if (c < 0 || c >= (int)m.expert_to_slot.size() || sl < 0 ||
+                    sl >= m.vram_slots || (size_t)sl >= m.slot_to_expert.size() ||
+                    (size_t)sl >= m.slot_last_use.size()) {
+                    continue; // stale promotion from a previous workspace profile
+                }
                 m.expert_to_slot[(size_t)c] = sl;
                 m.slot_to_expert[(size_t)sl] = c;
                 m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
@@ -2608,7 +2615,7 @@ struct NcEngine::Impl {
                 int slot = m.expert_to_slot[(size_t)e];
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
-                if (slot >= 0) {
+                if (slot >= 0 && slot < m.vram_slots && (size_t)slot < m.slot_to_expert.size()) {
                     stats.vram_expert_hits++;
                     if (m.cache_stats_on) m.note_vram_hit(slot, e);
                     m.slot_last_use[(size_t)slot] = ++m.lru_clock;
@@ -2717,7 +2724,7 @@ struct NcEngine::Impl {
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
-                    if (slot >= 0) {
+                    if (slot >= 0 && slot < m.vram_slots && (size_t)slot < m.slot_to_expert.size()) {
                         stats.vram_expert_hits++;
                         if (m.cache_stats_on) m.note_vram_hit(slot, e);
                         m.slot_last_use[(size_t)slot] = ++m.lru_clock;
@@ -2833,8 +2840,8 @@ struct NcEngine::Impl {
             size_t cpu_cold_taken = 0;
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
-                if (!gb.empty()) {
-                    int slot = m.expert_to_slot[(size_t)e];
+                int slot = m.expert_to_slot[(size_t)e];
+                if (!gb.empty() && slot >= 0 && slot < m.vram_slots && (size_t)slot < m.slot_to_expert.size()) {
                     for (size_t i = 0; i < gb.size(); i += max_gpu_g) {
                         int c = (int)std::min<size_t>(max_gpu_g, gb.size() - i);
                         GpuExpertGroup grp;
@@ -3533,6 +3540,11 @@ struct NcEngine::Impl {
                 for (int pi = 0; pi < m.promo_count; ++pi) {
                     const int c = m.promo_cands[pi];
                     const int sl = m.promo_slots[pi];
+                    if (c < 0 || c >= (int)m.expert_to_slot.size() || sl < 0 ||
+                        sl >= m.vram_slots || (size_t)sl >= m.slot_to_expert.size() ||
+                        (size_t)sl >= m.slot_last_use.size()) {
+                        continue;
+                    }
                     m.expert_to_slot[(size_t)c] = sl;
                     m.slot_to_expert[(size_t)sl] = c;
                     m.slot_last_use[(size_t)sl] = ++m.lru_clock;
@@ -4092,6 +4104,7 @@ void NcEngine::free_dyn_expert_pools() {
         m.peer_vram_slots = 0;
         m.adapt_active = false;
         m.promo_in_flight = false;
+        m.promo_count = 0;
     }
 }
 
