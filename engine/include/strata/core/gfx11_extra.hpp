@@ -62,6 +62,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_ATTN_LANECELL", "1"},
 #endif
         {"STRATA_ATTN_MERGE_V2", "1"},
+        {"STRATA_ATTN_V3", "1"},
+        {"STRATA_SELECT_LONG", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
         {"STRATA_EXPDEC", "1"},
@@ -76,10 +78,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GR_Q8_PFS", "1"},
     };
     if (windows) {
-        // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
-        // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.
+        // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls).
         t.push_back({"STRATA_VERIFY_ASYNC_LAUNCH", "1"});
-        t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
     }
     return t;
 }
@@ -100,7 +100,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_HIP_WMMA", "1"},
         {"STRATA_PA_FAST", "1"},
         {"STRATA_SELECT_WMMA", "1"},
+        {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
         {"STRATA_PF_GEMM", "1"},
+        {"STRATA_PF_HCDOWN", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_PF_FUSED", "1"},
         {"STRATA_PF_F16", "2"},

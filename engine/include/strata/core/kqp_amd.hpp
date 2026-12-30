@@ -67,26 +67,73 @@ inline bool strix_props_ok(const char* gcn, int integrated, int mp_count) {
     return arch_eq(gcn, "gfx1151", 7) && integrated != 0 && (mp_count == 40 || mp_count == 20);
 }
 
-// 0 = off, 1 = exact, 2 = fast
-inline int r9700_req_mode() {
-    static const int m = []() -> int {
+// 0 = off, 1 = exact, 2 = fast. explicit_req: user explicitly requested STRATA_KQP_R9700 (refusal logged only then).
+struct KqpR9700Req {
+    int mode;
+    bool explicit_req;
+};
+inline KqpR9700Req r9700_req() {
+    static const KqpR9700Req r = []() -> KqpR9700Req {
         const char* v = std::getenv("STRATA_KQP_R9700");
-        if (!kqp_amd_truthy(v)) return 0;
         const char* ex = std::getenv("STRATA_KQP_R9700_EXACT");
-        return kqp_amd_truthy(ex) ? 1 : 2;
+        const bool v_set = v != nullptr && v[0] != '\0';
+        const bool ex_set = ex != nullptr && ex[0] != '\0';
+        if (v_set) {
+            if (!kqp_amd_truthy(v)) return {0, true};
+            return {(ex_set && kqp_amd_truthy(ex)) ? 1 : 2, true};
+        }
+        if (ex_set) return {kqp_amd_truthy(ex) ? 1 : 0, true};
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+        // Unset default on validated discrete 32 GiB R9700: mirror STRATA_R9700_Q4 (fast by default, exact if EXACT=1, off if =0).
+        const char* q = std::getenv("STRATA_R9700_Q4");
+        const char* qex = std::getenv("STRATA_R9700_Q4_EXACT");
+        if (q != nullptr && q[0] != '\0') {
+            if (!kqp_amd_truthy(q)) return {0, false};
+            return {(qex != nullptr && qex[0] != '\0' && kqp_amd_truthy(qex)) ? 1 : 2, false};
+        }
+        if (qex != nullptr && qex[0] != '\0') return {kqp_amd_truthy(qex) ? 1 : 0, false};
+        return {2, false};
+#else
+        return {0, false};
+#endif
     }();
-    return m;
+    return r;
 }
+inline int r9700_req_mode() { return r9700_req().mode; }
 
-inline int strix_req_mode() {
-    static const int m = []() -> int {
+struct KqpStrixReq {
+    int mode;
+    bool explicit_req;
+};
+inline KqpStrixReq strix_req() {
+    static const KqpStrixReq r = []() -> KqpStrixReq {
         const char* v = std::getenv("STRATA_KQP_STRIX");
-        if (!kqp_amd_truthy(v)) return 0;
         const char* ex = std::getenv("STRATA_KQP_STRIX_EXACT");
-        return kqp_amd_truthy(ex) ? 1 : 2;
+        const bool v_set = v != nullptr && v[0] != '\0';
+        const bool ex_set = ex != nullptr && ex[0] != '\0';
+        if (v_set) {
+            if (!kqp_amd_truthy(v)) return {0, true};
+            return {(ex_set && kqp_amd_truthy(ex)) ? 1 : 2, true};
+        }
+        if (ex_set) return {kqp_amd_truthy(ex) ? 1 : 0, true};
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+        // X3: default ON on validated integrated 40-CU Strix Halo (gfx1151), mirroring STRATA_HALO_Q4
+        // (fast by default, exact if STRATA_HALO_Q4_EXACT=1, off if STRATA_HALO_Q4=0).
+        const char* h = std::getenv("STRATA_HALO_Q4");
+        const char* hex = std::getenv("STRATA_HALO_Q4_EXACT");
+        if (h != nullptr && h[0] != '\0') {
+            if (!kqp_amd_truthy(h)) return {0, false};
+            return {(hex != nullptr && hex[0] != '\0' && kqp_amd_truthy(hex)) ? 1 : 2, false};
+        }
+        if (hex != nullptr && hex[0] != '\0') return {kqp_amd_truthy(hex) ? 1 : 0, false};
+        return {2, false};
+#else
+        return {0, false};
+#endif
     }();
-    return m;
+    return r;
 }
+inline int strix_req_mode() { return strix_req().mode; }
 
 inline bool r9700_card_ok(int dev) {
     if (dev < 0 || dev >= 64) return false;
@@ -101,7 +148,7 @@ inline bool r9700_card_ok(int dev) {
                                           p.multiProcessorCount);
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok) {
+        if (!ok && r9700_req().explicit_req) {
             std::fprintf(stderr,
                          "strata: STRATA_KQP_R9700 refused on device %d (%s, %d CUs, %.1f GiB, %s): "
                          "requires discrete Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=28 GiB); running stock path\n",
@@ -113,7 +160,7 @@ inline bool r9700_card_ok(int dev) {
     return ok;
 #else
     int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel) && r9700_req().explicit_req) {
         std::fprintf(stderr, "strata: STRATA_KQP_R9700 refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;
@@ -132,7 +179,7 @@ inline bool strix_card_ok(int dev) {
     const bool ok = got && strix_props_ok(p.gcnArchName, p.integrated, p.multiProcessorCount);
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok) {
+        if (!ok && strix_req().explicit_req) {
             std::fprintf(stderr,
                          "strata: STRATA_KQP_STRIX refused on device %d (%s, %d CUs, %s): "
                          "requires integrated Strix Halo Radeon 8060S (gfx1151, 40 CUs / 20 WGPs); running stock path\n",
@@ -143,7 +190,7 @@ inline bool strix_card_ok(int dev) {
     return ok;
 #else
     int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel) && strix_req().explicit_req) {
         std::fprintf(stderr, "strata: STRATA_KQP_STRIX refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;

@@ -74,6 +74,20 @@ class Files(unittest.TestCase):
             self.assertEqual(F.find_mtp(Path(td) / "Qwen4-35B-A3B-Compact.strata"), Path(td) / F.MTP_FILE)
             self.assertIsNone(F.find_vision(Path(td) / "Qwen4-35B-A3B-Compact.strata"))
 
+    def test_find_mtp_accepts_the_published_name_at_the_pinned_size(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(F.FILES, {F.MTP_FILE: (5, F.FILES[F.MTP_FILE][1])}):
+            folder = Path(td)
+            model = folder / F.MODEL_FILES["Balanced"]
+            published = folder / F.REMOTE_NAMES[F.MTP_FILE]
+            published.write_bytes(b"cut")
+            self.assertIsNone(F.find_mtp(model))
+            published.write_bytes(b"12345")
+            self.assertEqual(F.find_mtp(model), published)
+
+            managed = folder / "managed"
+            managed.mkdir()
+            (managed / F.MTP_FILE).write_bytes(b"12345")
+            self.assertEqual(F.find_mtp(model, [managed]), managed / F.MTP_FILE)
 
 class Sources(unittest.TestCase):
     def test_the_shipped_list_is_the_public_hugging_face_repo_and_its_modelscope_copies_and_released(self):
@@ -107,6 +121,21 @@ class Sources(unittest.TestCase):
             self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact-v3.strata"])        # v3 has new names on the repo, the v2 files stay there
             self.assertEqual(F.urls_for("Qwen4-35B-A3B-Balanced.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Balanced-v3.strata"])
             self.assertEqual(F.urls_for("Qwen4-35B-A3B-Ultra.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Ultra.strata"])         # Ultra stays v2
+
+    def test_rehost_moves_only_the_shipped_list(self):
+        # #8039: setup passes a function that puts the shipped URLs on the person's chosen host; a source set by hand is used as written
+        mark = lambda u: "X:" + u
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "s.json"
+            p.write_text(json.dumps({"released": True, "sources": [{"kind": "http", "base": "https://example.invalid/m"},
+                                                                   {"kind": "http", "base": "", "files": {"a.strata": "https://example.invalid/a",
+                                                                                                         "b.strata": ["https://example.invalid/b1", "https://example.invalid/b2"]}}]}),
+                         encoding="utf-8")
+            got = F.sources(env={F.SOURCE_ENV: "https://example.invalid/env"}, cfg={"qwen4_source": "https://example.invalid/cfg"}, shipped=p, rehost=mark)
+            self.assertEqual([s["base"] for s in got], ["https://example.invalid/cfg", "https://example.invalid/env", "X:https://example.invalid/m", ""])
+            self.assertEqual(F.urls_for("a.strata", got[3]), ["X:https://example.invalid/a"])
+            self.assertEqual(F.urls_for("b.strata", got[3]), ["X:https://example.invalid/b1", "X:https://example.invalid/b2"])
+            self.assertEqual(F.sources(env={}, cfg={}, shipped=p), F.sources(env={}, cfg={}, shipped=p, rehost=None))      # no function: as before
 
     def test_a_source_set_by_hand_the_show_switch_or_a_file_list_the_family(self):
         self.assertTrue(F.offered(None, env={F.SOURCE_ENV: "https://example.invalid/x"}, cfg={}))
@@ -159,16 +188,16 @@ class Rule(unittest.TestCase):
         self.assertEqual(T.recommend(107.7, 64.0, unified=True, gpu_cap_gib=107.7), {"build": "Ultra", "ple": "Q8"})
         # Smaller 32 GiB cap (card budget 28 GiB, PLE on SSD): Balanced fits (22.6 GiB + work + KV <= 28 GiB), Ultra does not
         self.assertEqual(T.recommend(32.0, 64.0, unified=True, gpu_cap_gib=32.0)["build"], "Balanced")
-        # Pinned UD-Q4_K_XL revision (2026-12-07 Unsloth MTP update), byte sizes, SHA-256 hashes, and earlier 2026-12-04 fallback hashes
-        self.assertEqual(F.GGUF_REVISION, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c")
-        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"))
+        # Pinned UD-Q4_K_XL revision (2026-12-29 Unsloth Dynamic v3.5, #12233), byte sizes, SHA-256 hashes, and earlier 2026-12-07/2026-12-04 fallback pins
+        self.assertEqual(F.GGUF_REVISION, "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda")
+        self.assertEqual(F.GGUF_FILES["shard1"][1:], (25_096_552_544, "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"))
         self.assertEqual(F.GGUF_FILES["shard2"][1:], (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"))
         self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"))
         self.assertEqual(F.GGUF_FILES["mmproj"][1:], (902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"))
         expected_unsloth = {
-            "UD-Q4_K_XL": ("df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+            "UD-Q4_K_XL": ("a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
             "UD-IQ4_XS": ("9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832", "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
-            "UD-IQ3_XXS": ("baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30", "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+            "UD-IQ3_XXS": ("0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4", "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
             "UD-Q5_K_XL": ("22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3", "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"),
             "UD-Q6_K_XL": ("106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33", "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
             "UD-Q8_K_XL": ("30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8", "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
@@ -500,25 +529,34 @@ class KvChoice(unittest.TestCase):
 
 
 class MtpSpecK(unittest.TestCase):
-    """`--spec K --spec-min-p 0.5` of the GGUF build's drafter: K = 3 on every card (Q4-SMALL's matrix), one default and an empty per-card override table."""
+    """`--spec K --spec-min-p 0.5` of the GGUF build's drafter: K = 3 default, K = 4 on D2-measured Blackwell / A4000 cards."""
 
     def test_k_is_3_everywhere(self):
         self.assertEqual(QF.MTP_SPEC_DEFAULT, 3)
         self.assertEqual(QF.mtp_spec_k(), 3)
-        for card in ("NVIDIA GeForce RTX 5090", "RTX 5080", "RTX 3080", "RTX 3060", "RTX 5060", "Radeon RX 9070", "Apple M4"):
+        for card in ("NVIDIA GeForce RTX 5090", "RTX 5080", "RTX PRO 6000", "RTX 5070 Ti", "RTX A4000"):
+            self.assertEqual(QF.mtp_spec_k(card), 4, card)
+        for card in ("RTX 3080", "RTX 3060", "RTX 5060", "Radeon RX 9070", "Apple M4"):
             self.assertEqual(QF.mtp_spec_k(card), 3, card)
 
     def test_the_per_card_table(self):
-        self.assertEqual(QF.MTP_SPEC_BY_CARD, {})
+        self.assertEqual(QF.MTP_SPEC_BY_CARD, {
+            "rtx 5090": 4,
+            "rtx pro 6000": 4,
+            "rtx 5080": 4,
+            "rtx 5070 ti": 4,
+            "rtx a4000": 4,
+        })
         with mock.patch.dict(QF.MTP_SPEC_BY_CARD, {"3060": 2}):
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 3060"), 2)
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 4060 Ti"), 3)
 
     def test_the_elastic_kv_of_the_gguf_build(self):
-        # Q4-ELASTIC: --kv-resident (the Unsloth rule, gpu_fit.unsloth_kv_resident_default) when the card and the RAM are known and the context is 64K or more
+        # Q4-ELASTIC + A7.5 (#11370): --kv-resident applies on <= 16 GB (and 20 GB at >= 128K), NOT forced on >= 24 GB single-chat
         g = F.gguf_engine_args("/t/trunk", "/t/s2", ctx=131072, vram_gb=12, ram_gb=32)
         self.assertEqual(g[g.index("--kv-resident") + 1], "16384")
-        self.assertEqual(F.kv_resident_args(24, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(16, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072), [])                     # A7.5 (#11370): >= 24 GB single-chat does not force --kv-resident 32768
         self.assertEqual(F.kv_resident_args(12, 32, 8192), [])                      # a short context stays on the card
         self.assertEqual(F.kv_resident_args(12, 32, 32768), [])                     # 32K: the KV is 0.67 GiB, streaming it cost 17 % of the prefill (measured)
         self.assertEqual(F.kv_resident_args(12, 8, 131072), [])                     # no room in RAM

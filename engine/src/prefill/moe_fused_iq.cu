@@ -20,12 +20,15 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "../backends/cuda/schedule_scope.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/fused_tq_default.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
+#include "strata/prefill/hip_prompt_path.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/kqp_cuda.hpp"
@@ -67,6 +70,7 @@
 namespace strata::prefill::fp4_tc {
 bool available();
 bool wanted();
+bool model_has_input_scale();
 }  // namespace strata::prefill::fp4_tc
 #endif
 
@@ -186,8 +190,12 @@ __host__ __device__ constexpr int t75_slot(int t) {
     return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
 }
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
+// Turing's IQ3_S / IQ4_XS downs (Qwen4 UD-IQ3_XXS): where this copy takes the sm_80+ IQ downs too (kKqDownGeo: n_ff a whole number of 256-value
+// blocks, q4_lite's 512; not Flash-Next's 640, not the Qwen3.6 copy)
+constexpr bool kT75IqDown = kKqDownGeo;
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
-                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
+                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true) |
+                                 (kT75IqDown ? t75_bit(T_IQ3_S, false) | t75_bit(T_IQ4_XS, false) : 0u);   // Qwen4 UD-IQ3_XXS's downs (STRATA_PF_FUSED_SM75_DN)
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
@@ -239,10 +247,12 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
 #else
     // (the K-quant downs: Q5_K / Q6_K rows of 256-value super-blocks, i.e. a K that is a multiple of 256 - Qwen3.6's n_ff 512; the Flash-Next geometry (640) has none; the K-quant gate/up Q4_K / Q5_K:
     // their K is the model width, 2,560 / 2,048 = 10 / 8 super-blocks)
-    return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q2_K || t == T_Q3_K || t == T_Q4_K || t == T_Q5_K)
+    return gu ? (t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q2_K || t == T_Q3_K || t == T_Q4_K || t == T_Q5_K)
               : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q2_K || t == T_Q3_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0));
 #endif
 }
+// Card-selection / tile-rule staging predicate (excludes T_IQ2_S so non-sm_121 default/tile rules stay unchanged).
+__host__ __device__ constexpr bool sw_rule_on(int t, bool gu) { return sw_on(t, gu) && !(gu && t == T_IQ2_S); }
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
 // the 32-value-block formats (two blocks a 64-value stage), gate/up (Q8_0) or down
 __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == T_Q5_0 || t == T_Q8_0; }
@@ -490,6 +500,17 @@ __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, ui
     qx = __vsub4(gx ^ m0, m0);
     qy = __vsub4(gy ^ m1, m1);
 }
+// Branchless native-SASS sign application for non-zero codebook grid bytes (e.g. IQ3_S odd values 1..15).
+// Since no grid byte is 0, (g ^ 0xFF) + 1 == -g never carries into the next byte; bit-exact with signed8
+// while eliminating emulated __vcmpne4/__vsub4 sequences on sm_89.
+__device__ __forceinline__ void signed8_nz(uint32_t gx, uint32_t gy, uint32_t sb, uint32_t& qx, uint32_t& qy) {
+    const uint32_t c0 = ((sb & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t c1 = (((sb >> 4) & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m0 = c0 * 0xFFu;
+    const uint32_t m1 = c1 * 0xFFu;
+    qx = (gx ^ m0) + c0;
+    qy = (gy ^ m1) + c1;
+}
 #if defined(__HIPCC__)
 // gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
 // sign byte b; for the 7-bit sign formats per 7 bits, the parity bit folded in) is {m0, c0, m1, c1}: m = 0xFF in the
@@ -581,7 +602,9 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
     } else if constexpr (T == T_IQ3_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
     } else if constexpr (T == T_IQ3_S) {
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 74 + 4 * ib);
+        // block_iq3_s is 110 bytes (2 mod 4): odd super-blocks have bp+2+8*ib, bp+6+8*ib, bp+74+4*ib 4-byte aligned.
+        // ld32a uses a single 32-bit load on aligned blocks (warp-uniform branch), halving 16-bit load count.
+        w[0] = ld32a(bp + 2 + 8 * ib); w[1] = ld32a(bp + 6 + 8 * ib); w[2] = ld32a(bp + 74 + 4 * ib);
         w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
     } else if constexpr (T == T_IQ4_XS) {
 #pragma unroll
@@ -990,8 +1013,8 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             signed8t(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
                      sgn[(w[2] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
-                    ((w[2] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+            signed8_nz(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
+                       (w[2] >> (8 * l)) & 255u, q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
@@ -1246,11 +1269,32 @@ template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-    [[maybe_unused]] constexpr bool DM16 = false;
+    [[maybe_unused]] constexpr bool DM16 = false, scheduled = false;
 #include "moe_fused_iq_body.inc"
 }
 
 #if !defined(__HIPCC__)
+// Keep the original grid-stride kernel and its shared-memory requirements for
+// callers outside the qualified schedule, including the other model shapes.
+template <int WT, bool GU>
+__global__ void __launch_bounds__(THREADS, 1)
+queued_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    [[maybe_unused]] constexpr int WW = 2, NT = THREADS;
+    [[maybe_unused]] constexpr bool F16 = false, DM16 = false, scheduled = true;
+#include "moe_fused_iq_body.inc"
+}
+
+template<int WT, bool GU, int Choice=2, int WW=2, int NT=Choice==4 ? 256 : 512, bool F16=false>
+__global__ void __launch_bounds__(NT, (Choice==1 || Choice==4) ? 2 : 1)
+whole_stage_kernel(const Batch b,const NativeGeom geo,const Tables tb,const uint8_t* __restrict__ act,
+         const int32_t* __restrict__ src,uint8_t* __restrict__ out,float* __restrict__ dm) {
+    constexpr bool DM16=false, direct=Choice==1 || Choice==4;
+    constexpr bool whole5=Choice==2 && WT==T_Q5_K, whole6=Choice==2 && WT==T_Q6_K;
+    constexpr bool whole=whole5||whole6;
+    constexpr int local_ld=whole6?64:WLD;
+#include "whole_stage.inc"
+}
 template <int WT, int WW>
 __global__ void __launch_bounds__(THREADS, 1)
 native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -1258,7 +1302,7 @@ native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const u
     [[maybe_unused]] constexpr bool GU = false;
     [[maybe_unused]] constexpr int NT = THREADS;
     [[maybe_unused]] constexpr bool F16 = false;
-    [[maybe_unused]] constexpr bool DM16 = true;
+    [[maybe_unused]] constexpr bool DM16 = true, scheduled = false;
 #include "moe_fused_iq_body.inc"
 }
 #endif
@@ -1610,7 +1654,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
 // 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the K16 scales stay per WMMA).  NW_DROW is the
 // D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
 // (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define STRATA_NAT_W11 1
 #else
 #define STRATA_NAT_W11 0
@@ -2929,6 +2973,7 @@ struct DevInfo {
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
+    int occ_t75d = 1;     // Turing (STRATA_PF_FUSED_SM75): the IQ3_S / IQ4_XS downs' blocks per multiprocessor (their own, so d.occ does not change)
     bool kqd4 = false;  // the Q4_K down kernel is set up too (UD-IQ4_XS: an IQ4_XS gate/up with a Q4_K down; kKqDownGeo, STRATA_PF_FUSED_KQD)
     int occ_kqd4 = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
@@ -3051,6 +3096,12 @@ template <int T> bool setup_dm16() { return setup_dm16_ww<T, 4>() && setup_dm16_
 #else
 template <int T> bool setup_dm16() { return false; }
 #endif
+// STRATA_PF_FUSED_SM75_DN=0: Turing without the downs this set adds (the Qwen4 UD-IQ3_XXS IQ3_S / IQ4_XS / Q4_K downs, UD-Q4_K_XL's Q5_K / Q6_K downs);
+// those layers stay on the FP16 / int8 prompt paths (a diagnostic)
+bool sm75_dn_off() {
+    static const bool off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_DN"); return v != nullptr && v[0] == '0'; }();
+    return off;
+}
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
 // A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
 template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
@@ -3128,7 +3179,7 @@ static int occ_blocks(bool w12, int type, bool gu) {
     // The K-quant kernels (Q4_K / Q5_K gate/up, Q5_1 down) reach this launch only with the trial switch STRATA_PF_KQ_OCC=1 (experts_native):
     // 3 blocks per WGP, measured on gfx1201 (R9700, hip_prefill_fused_iq, one layer, 8,192 tokens x top 10 over 512 experts): Q4_K / Q5_1 16.57 ms
     // on the default launch, 15.96 at 4 blocks, 15.54 at 3, 16.52 at 2; Q5_K / Q5_1 17.25 / 16.69 / 16.20 / 17.18; parity and outputs unchanged.
-    if (type == T_Q4_K || type == T_Q5_K || type == T_Q5_1) return 3;
+    if (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K || type == T_Q5_1) return 3;
     return gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
 }
 #endif
@@ -3166,6 +3217,9 @@ const DevInfo& dev_info() {
         d.g1150 =props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1150");
 #if defined(PP890_ALLOW_GFX1151)   // (only the microbench's objects on a Strix Halo: correctness runs of this path off the 890M; no engine build defines it)
         d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
+#endif
+#if defined(PP890_ALLOW_GFX1103)    // (STRATA_HIP_PP890_GFX1103=ON only: the PP890 kernels on the Radeon 780M, which has the same gfx11 WMMA)
+        d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1103"));
 #endif
 #endif
         d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
@@ -3222,6 +3276,19 @@ const DevInfo& dev_info() {
             t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
             t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
             t75_setup<T_IQ4_NL, false>(d, occ);
+            // Qwen4 UD-IQ3_XXS / UD-Q3_K_XL (q4_lite, n_ff 512): its IQ3_S downs (behind IQ3_XXS), IQ4_XS downs (behind IQ3_S) and Q4_K downs (behind IQ4_XS / IQ3_S,
+            // the code sums from the i-quant gate/up epilogue) on the same kernels.  STRATA_PF_FUSED_SM75_DN=0 leaves them off (sm75_dn_off).
+            if (!sm75_dn_off()) {
+                if constexpr (kT75IqDown) {
+                    int otd = 1 << 20;
+                    t75_setup<T_IQ3_S, false>(d, otd);
+                    t75_setup<T_IQ4_XS, false>(d, otd);
+                    d.occ_t75d = otd;
+                }
+                if constexpr (kKqDownGeo) {
+                    if (int o4d = 1 << 20; setup_ww<T_Q4_K, false, 2>(o4d)) { d.kqd4 = true; d.occ_kqd4 = o4d; }
+                }
+            }
         }
         // TUNE-0216: the K-quant pairs on Turing (UD-Q4_K_XL / UD-Q6_K_XL of Flash-Next, Qwen3.6's UD-Q4_K_XL through the Qwen3.6 copy), under the same switches as sm_80+ (a build
         // without MMQ sets them before main: own_only_switches.hpp; a build with MMQ keeps them off unless asked).  Without these instances a Turing card ran those layers on the plain
@@ -3234,6 +3301,15 @@ const DevInfo& dev_info() {
             if (int o4 = 1 << 20; kqv != nullptr && kqv[0] == '1' && setup_ww<T_Q4_K, true, 2>(o4) && setup_ww<T_Q5_K, true, 2>(o4) && setup_ww<T_Q5_1, false, 2>(o4)) {
                 d.kq = true;
                 d.occ_kq = o4;
+                if constexpr (kKqDownGeo) {
+                    const char* kqdv = std::getenv("STRATA_PF_FUSED_KQD");
+                    const bool kqd_on = kqdv == nullptr || kqdv[0] != '0';
+                    if (int o5 = 1 << 20, o6 = 1 << 20; !sm75_dn_off() && kqd_on && setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)) {
+                        d.kqd = true;
+                        d.occ_kqd5 = o5;
+                        d.occ_kqd6 = o6;
+                    }
+                }
                 if (int o5 = 1 << 20; setup_ww<T_Q8_0, false, 2>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
             }
             if (int o6 = 1 << 20; q8d_cuda_requested() && setup_ww<T_Q8_0, false, 2>(o6)) { d.q8d = true; d.occ_kq8 = o6; }
@@ -3355,6 +3431,16 @@ const DevInfo& dev_info() {
                     d.kqd4 = true;
                     d.occ_kqd4 = o4d;
                     d.dm16_q4k = setup_dm16<T_Q4_K>();
+                }
+            }
+            if (!d.kqd && kqd_on) {
+                int o5 = 1 << 20, o6 = 1 << 20;
+                if (setup_one<T_Q5_K, false>(o5) && setup_one<T_Q6_K, false>(o6)) {
+                    d.kqd = true;
+                    d.occ_kqd5 = o5;
+                    d.occ_kqd6 = o6;
+                    d.dm16_q5k = setup_dm16<T_Q5_K>();
+                    d.dm16_q6k = setup_dm16<T_Q6_K>();
                 }
             }
             if (d.q2n) {
@@ -3508,6 +3594,9 @@ bool kqp_strix_h11p_wanted() {
     return kqp_strix_pf_on() && (m == 0 || m == 1);
 }
 #endif
+#if defined(__HIPCC__)
+bool f16_kq23_requested();
+#endif
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
@@ -3521,6 +3610,8 @@ bool gu_covered(int t) {
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
+           || ((t == T_Q2_K || t == T_Q3_K) && f16kq::covers(t) && dev_info().g11_wmma && !dev_info().w12 && f16::requested() && f16_kq23_requested())
+           || ((t == T_Q4_K || t == T_Q5_K) && dev_info().w12)   // gfx12: the native WMMA K-quant gate/up (STRATA_PF_FUSED=1)
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
            || (t == T_Q8_0 && (((dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q8gu_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))   // STRATA_PF_FUSED_Q8GU=1 on gfx12 / RX 7900 XT fast mode; STRATA_HALO_Q4=1 fast form on gfx1151
            || (t == T_Q6_K && (((dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q6k_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))    // STRATA_PF_FUSED_Q6K=1 on gfx12 / RX 7900 XT fast mode; STRATA_HALO_Q4=1 fast form on gfx1151
@@ -3534,6 +3625,7 @@ bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
+           || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0 && dev_info().w12)   // gfx12: the native WMMA K-quant down (KQD256)
 #endif
         ;
 }
@@ -3595,6 +3687,16 @@ bool q50_on(const DevInfo& d) {
 // STRATA_PF_F16): not measured with this switch.
 bool q8d_hip_requested() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8D"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// X2 (#10909): STRATA_PF_FUSED_IQD=1 (opt-in, gfx12): IQ2_*/IQ3_*, IQ4_XS, Q4_K down on native_w11_kernel (n_ff % 256 == 0).
+bool iqd_hip_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// X2 (#11185): STRATA_PF_F16_KQ23=1 (opt-in, gfx11 with STRATA_PF_F16=1): Q2_K/Q3_K fused FP16 WMMA kernel (kq23_kernel).
+bool f16_kq23_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_F16_KQ23"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 // STRATA_PF_FUSED_TQ on HIP (phase 4, opt-in, gfx12 only): "1" lets Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T layers take native_w11_kernel's
@@ -3674,6 +3776,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (d.gsq_iq_down && d.g11_wmma && !d.w12 && iq_down_format(t)) return true;
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
     if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d) || (d.g11_wmma && strata::core::rdna23_rx7900xt() && (q8gu_hip_requested() || q6k_hip_requested())))) return true;
+    if ((iq_down_format(t) || t == T_IQ4_XS || t == T_Q4_K) && d.w12 && D_ROWS_K % 256 == 0 && iqd_hip_requested()) return true;
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
     if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
@@ -3681,7 +3784,9 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
     if (((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_d_ok(t)) return true;
     if (t == T_Q4_K && D_ROWS_K % 256 == 0) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): Q4_K down when n_ff is a multiple of 256 (q4_lite)
+    if ((t == T_Q2_K || t == T_Q3_K) && f16kq::covers_down(t) && d.g11_wmma && !d.w12 && f16::requested() && f16_kq23_requested()) return true;
 #else
+    if (d.t75 && (t == T_IQ3_S || t == T_IQ4_XS)) return (d.t75_set & t75_bit(t, false)) != 0;   // Turing: the UD-IQ3_XXS downs (dev_info)
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_IQ4_XS) return d.iq4xs_d;
@@ -3696,12 +3801,15 @@ bool d_covered_on(int t, const DevInfo& d) {
 
 #if !defined(__HIPCC__)
 // Turing: whether the pair has set-up kernels here - the canonical Q2_0 pair, or an i-quant gate/up of kT75Formats (t75_set) with an IQ4_NL (t75_set) or Q2_0 down
-// (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0)
+// (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0;
+// kKqDownGeo: the Q5_K / Q6_K downs behind a Q4_K / Q5_K gate/up, and the Q6_K down behind a Q6_K gate/up, when STRATA_PF_FUSED_KQD set them up - d.kqd)
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
     if (gu_type == T_Q2_0) return d_type == T_Q2_0;
-    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
-    if (gu_type == T_Q6_K) return d.q6k && d_type == T_Q8_0;
+    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8) || (kKqDownGeo && (d_type == T_Q5_K || d_type == T_Q6_K) && d.kqd));
+    if (gu_type == T_Q6_K) return d.q6k && (d_type == T_Q8_0 || (kKqDownGeo && d_type == T_Q6_K && d.kqd));
     if (gu_type == T_Q8_0) return d.q8gu && d_type == T_Q8_0;
+    if ((gu_type == T_IQ4_XS || gu_type == T_IQ3_S) && d_type == T_Q4_K) return kKqDownGeo && d.kqd4 && (d.t75_set & t75_bit(gu_type, true)) != 0;   // (UD-IQ3_XXS's last 8 layers, UD-Q3_K_XL's 24 IQ3_S/Q4_K layers)
+    if (gu_type == T_IQ4_XS && d_type == T_Q5_K) return kKqDownGeo && d.kqd && (d.t75_set & t75_bit(T_IQ4_XS, true)) != 0;   // (UD-Q4_K_S/M's 8 IQ4_XS/Q5_K layers)
     if (t75_bit(gu_type, true) == 0 || (d.t75_set & t75_bit(gu_type, true)) == 0) return false;
     return d_type == T_Q2_0 || (d_type == T_Q8_0 && d.q8d) || (t75_bit(d_type, false) != 0 && (d.t75_set & t75_bit(d_type, false)) != 0);
 }
@@ -3730,6 +3838,58 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
             return;
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
+        const auto& schedule = cuda_provider::active_schedule;
+        if (ww == 2 && schedule.routed_whole_stage) {
+            // place_kernel has finished using fill. No consumer reads it after placement.
+            if constexpr (T == T_Q5_K || (!GU && T == T_Q6_K)) {
+                if (grid == 170) {
+                    constexpr int bytes = T == T_Q6_K
+                      ? 2*128*(64+16)+128*(2*80+4)+2*128*224
+                      : 2*128*96+128*(3*80+4)+2*128*176;
+                    static_assert(bytes<=101376 && 18432<=2*128*(64+16));
+                    static thread_local const bool enabled=[] {
+                        if constexpr (T == T_Q6_K) {
+                            cudaFuncAttributes attributes{};
+                            if (cudaFuncGetAttributes(&attributes, whole_stage_kernel<T, GU>) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                return false;
+                            }
+                            if (!cuda_provider::supports_whole_q6(attributes.binaryVersion, attributes.ptxVersion))
+                                return false;
+                        }
+                        auto e=cudaFuncSetAttribute(whole_stage_kernel<T,GU>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
+                        if(e!=cudaSuccess)cudaGetLastError();
+                        return e==cudaSuccess;
+                    }();
+                    if (enabled) {
+                        ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
+                        whole_stage_kernel<T,GU><<<grid,THREADS,bytes,s>>>(b,g,tb,a,src,o,dm);
+                        strata::dispatch::Stats::get().note(GU ? "routed_whole_stage_gu" : "routed_whole_stage_down");
+                        return;
+                    }
+                }
+            }
+        }
+        if (ww == 2 && schedule.routed_queue) {
+            // A specialized kernel needs its own opt-in shared-memory limit.
+            constexpr int queued_bytes = (int) smem_bytes(T, 2, ASTAGES, THREADS, false, GU);
+            static thread_local const bool queued_ready = [] {
+                const auto status = cudaFuncSetAttribute(queued_kernel<T, GU>,
+                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, queued_bytes);
+                if (status != cudaSuccess) (void) cudaGetLastError();
+                return status == cudaSuccess;
+            }();
+            if (queued_ready) {
+                ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
+                strata::dispatch::Stats::get().note(GU ? "routed_queue_gu" : "routed_queue_down");
+                queued_kernel<T, GU><<<grid, THREADS, queued_bytes, s>>>(b, g, tb, a, src, o, dm);
+                return;
+            }
+        }
+    }
+#endif
 #endif
     if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
     else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
@@ -3850,7 +4010,7 @@ int launch_ww(const Batch& b, const NativeGeom& g, int64_t n, int n_expert, bool
             return t75_ww(dv, g, f != 0 ? f : strata::prefill::fused_tile::t75_pick(n, n_expert, g.gu_type == T_Q2_0));
         }
     }
-    if ((staged || sw_on(g.d_type, false)) && !staged_blobs_ok(b, g)) return strata::prefill::fused_tile::kUnstagedWw;
+    if ((staged || sw_on(g.gu_type, true) || sw_on(g.d_type, false)) && !staged_blobs_ok(b, g)) return strata::prefill::fused_tile::kUnstagedWw;
 #else
     (void) b;
     (void) g;
@@ -3877,6 +4037,7 @@ KqpStageCaps kqp_stage_caps(const DevInfo& d, int gu_type, int d_type) {
         case T_Q3_K:   c.gu_occ = d.kqp_q3k_gu ? d.occ_kqp_q3k_gu : 0; break;
         case T_Q4_K:
         case T_Q5_K:   c.gu_occ = d.kq ? d.occ_kq : 0; break;
+        case T_IQ3_S:  c.gu_occ = d.occ; break;
         case T_IQ4_XS: c.gu_occ = d.occ; break;
         default:       c.gu_occ = 0; break;
     }
@@ -3885,6 +4046,7 @@ KqpStageCaps kqp_stage_caps(const DevInfo& d, int gu_type, int d_type) {
         case T_Q2_K:   c.d_occ = d.kqp_q2k_d ? d.occ_kqp_q2k_d : 0; break;
         case T_Q3_K:   c.d_occ = d.kqp_q3k_d ? d.occ_kqp_q3k_d : 0; break;
         case T_Q4_K:   c.d_occ = d.kqd4 ? d.occ_kqd4 : 0; break;
+        case T_Q5_K:   c.d_occ = d.kqd ? d.occ_kqd5 : 0; break;
         case T_IQ4_XS: c.d_occ = d.iq4xs_d ? d.occ_iq4xs_d : 0; break;
         default:       c.d_occ = 0; break;
     }
@@ -3908,6 +4070,7 @@ void experts_native_kqp(const DevInfo& d, const KqpStageCaps& caps, const Batch&
         case T_Q3_K:   launch<T_Q3_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_Q4_K:   launch<T_Q4_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_Q5_K:   launch<T_Q5_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_IQ3_S:  launch<T_IQ3_S,  true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ4_XS: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         default:
             std::fprintf(stderr, "prefill fused experts (kqp): unsupported gate/up type %d\n", g.gu_type);
@@ -3921,6 +4084,12 @@ void experts_native_kqp(const DevInfo& d, const KqpStageCaps& caps, const Batch&
         case T_Q4_K: {
             const bool d16 = dm16_want && d.dm16_q4k;
             launch<T_Q4_K, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s, d16);
+            if (d16) dm16_used = true;
+            break;
+        }
+        case T_Q5_K: {
+            const bool d16 = dm16_want && d.dm16_q5k;
+            launch<T_Q5_K, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s, d16);
             if (d16) dm16_used = true;
             break;
         }
@@ -4057,6 +4226,7 @@ bool native_supported(int gu_type, int d_type) {
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
+        if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing (STRATA_PF_FUSED_SM75): its own set-up (dev_info); not the sm_80+ IQ-down kernels
         return strata::prefill::fused_tile::default_gate_format(gu_type) && d_covered_on(d_type, d) &&
                (env == 1 || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
     }
@@ -4099,14 +4269,16 @@ bool native_supported(int gu_type, int d_type) {
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
         const bool fp4_avail = strata::prefill::fp4_tc::available();
+        const bool has_input_scale = strata::prefill::fp4_tc::model_has_input_scale();
 #else
         constexpr bool fp4_avail = false;
+        constexpr bool has_input_scale = true;
 #endif
         bool degraded = false;
         // This branch requires explicit STRATA_PF_FUSED=1 below. Prefer its W4A8 kernels on a non-FP4
         // device even if an MMQ build is present; fp16 still explicitly selects the reference path.
         const bool mode_ok = strata::prefill::nvfp4_fused_covers(std::getenv("STRATA_PREFILL_NVFP4"), fp4_avail,
-                                                                 false, &degraded);
+                                                                 false, &degraded, has_input_scale);
         const DevInfo& d = dev_info();
         const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
         const bool takes = gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers &&
@@ -4128,11 +4300,18 @@ bool native_supported(int gu_type, int d_type) {
     if constexpr (kKqDownGeo) {   // Qwen4's UD-Q4_K_XL: a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down (STRATA_PF_FUSED_KQD; the minimum's code sums come from the same gate/up epilogue as the Q5_1 down's)
         if ((gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K)) {
             const DevInfo& d = dev_info();
+            if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing (STRATA_PF_FUSED_SM75 + STRATA_PF_FUSED_KQ=1): its own set-up (dev_info)
             return d.ok && d.kq && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
-        if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
+        if ((gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS || gu_type == T_IQ3_S) && d_type == T_Q4_K) {   // Q4_K_S / UD-IQ4_XS / UD-Q3_K_XL: gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo)
             const DevInfo& d = dev_info();
+            if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing (STRATA_PF_FUSED_SM75): its own Q4_K down set-up (dev_info)
             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        }
+        if (gu_type == T_IQ4_XS && d_type == T_Q5_K) {   // UD-Q4_K_S / UD-Q4_K_M / UD-Q5_K_S: IQ4_XS gate/up writes the code sums the Q5_K down's minimum reads (kKqDownGeo)
+            const DevInfo& d = dev_info();
+            if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);
+            return d.ok && d.kq && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
     }
     if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
@@ -4149,6 +4328,7 @@ bool native_supported(int gu_type, int d_type) {
     }
     if (d_type == T_IQ4_XS) {
         const DevInfo& d = dev_info();
+        if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing (STRATA_PF_FUSED_SM75): its own IQ4_XS down set-up (dev_info), not iq4xs_d
         if (!d.ok || !d.iq4xs_d || d.t75 || d.occ_nt > 0 || d.ws) return false;
     }
     // CUDA: unset, on by default on a compute capability 12.0 card with 80+ SMs (sm120_series.hpp, STRATA_SM120_PERF=0 off) for the gate/up
@@ -4174,57 +4354,70 @@ bool native_supported(int gu_type, int d_type) {
         // 0.930 [0.881, 0.988] at 2,048 and 0.973 [0.898, 1.057] at 8,192 ids); STRATA_PF_FUSED_SM40=0 takes them back to MMQ (a diagnostic like STRATA_PF_FUSED_SM86=0).  The rule itself is
         // fused_tile::default_takes_env (unit-tested over every card flag, SM count, switch state and launch kind).  This whole branch is CUDA-only (the #if !defined(__HIPCC__) above): a HIP build never reads it.
         static const int sm40_env = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM40"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
-        return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), d_type == T_IQ4_NL || d_type == T_Q2_0 || (d_type == T_IQ4_XS && d.iq4xs_d), gu_type) && !d.t75 &&
+        return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_rule_on(gu_type, true), d_type == T_IQ4_NL || d_type == T_Q2_0 || (d_type == T_IQ4_XS && d.iq4xs_d), gu_type) && !d.t75 &&
                d_covered_on(d_type, d);
     }
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in (STRATA_PF_FUSED=1 as well) takes the Q2_0 / Q2_0 pair only
 #endif
 #if defined(__HIPCC__)
-    // The trellis pairs on gfx12 (opt-in STRATA_PF_FUSED_TQ=1; gu_covered checked it above) and on gfx1151 (tq_hip_pair): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T only, with
-    // CUDA's geometry rule (whole 128-value blocks along both K; a folded down's FP32 H row inside the row's own n_embd-float output row).  Any other
-    // pairing with a trellis format: MMQ.
-    if (is_tq(gu_type) || is_tq(d_type)) {
-        constexpr bool geo_ok = D_ROWS_K <= D_ROWS_N && D_ROWS_K % 128 == 0 && GU_ROWS_K % 128 == 0;
+    // X2: Unified HIP prompt_path(card, gate, down) selector (include/strata/prefill/hip_prompt_path.hpp).
+    {
         const DevInfo& d = dev_info();
-        // gfx1151 (fused_tq_hip.hpp): Gyro-S's pair by STRATA_PF_TQ_G1151 and its default, Gyro-M's only with STRATA_PF_TQ_G1151=1
-        return geo_ok && d.ok && tq_hip_pair(d, gu_type == T_TQK6 && d_type == T_TQK7, gu_type == T_TQ2_T && d_type == T_TQ2_T);
-    }
-    // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1), RX 7900 XT fast mode, or the Strix Halo (STRATA_HALO_Q4=1 fast form): with a Q8_0 down only.
-    if (gu_type == T_Q8_0) {
-        const DevInfo& d = dev_info();
-        const bool arch_ok = d.w12 || (d.g11_wmma && strata::core::rdna23_rx7900xt());
-        return d_type == T_Q8_0 && d.ok && ((arch_ok && q8gu_hip_requested()) || (d.g1151 && strata::core::halo_q4_fast()));
-    }
-    // A Q6_K gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q6K=1) or RX 7900 XT fast mode: with Q8_0 (or Q6_K on gfx1100 when D_ROWS_K % 256 == 0) down; on the Strix Halo (STRATA_HALO_Q4=1 fast form):
-    // Q6_K or Q8_0 down (e.g. UD-Q6_K_XL).
-    if (gu_type == T_Q6_K) {
-        const DevInfo& d = dev_info();
-        const bool arch_ok = d.w12 || (d.g11_wmma && strata::core::rdna23_rx7900xt());
-        const bool d_ok = d_type == T_Q8_0 || (d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && d_type == T_Q6_K);
-        const bool halo_q6 = d.g1151 && strata::core::halo_q4_fast() &&
-                             (d_type == T_Q8_0 || (d_type == T_Q6_K && D_ROWS_K % 256 == 0));
-        return d.ok && ((d_ok && arch_ok && q6k_hip_requested()) || halo_q6);
-    }
-    // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
-    if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
-        static const bool mode_ok = [] { const char* v = std::getenv("STRATA_PREFILL_NVFP4"); return v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0; }();
-        const DevInfo& d = dev_info();
-        return gu_type == T_NVFP4 && d_type == T_NVFP4 && mode_ok && d.ok && d.g11_wmma && !d.w12 && h11p_wanted();
-    }
-    // K-quant pairs on RX 7900 XT (gfx1100) fast mode (!STRATA_RDNA23_EXACT): opt into native_w11_kernel without needing STRATA_PF_FUSED=1.
-    if ((gu_type == T_Q4_K || gu_type == T_Q5_K) && strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact() && kq_on()) {
-        const DevInfo& d = dev_info();
-        return d.ok && d.g11_wmma && !d.w12 && d_covered_on(d_type, d);
-    }
-    // R9700 (gfx1201, >=30 GiB, STRATA_R9700_Q4=1 fast mode): unlock fused MoE for GSQ-RCO-IQ3_S and UD-Q*_K_XL pairs.
-    if (r9700_fused_moe_on()) {
-        const DevInfo& d = dev_info();
-        if (d.ok && d.w12 && r9700_takes_pair(gu_type, d_type)) return true;
-    }
-    // KQP AMD (STRATA_KQP_R9700=1 / STRATA_KQP_STRIX=1): unlock fused grouped scalar K-quant MoE across all 160/160 GSQ-RCO layers.
-    if (kqp_r9700_pf_on() || kqp_strix_pf_on()) {
-        const DevInfo& d = dev_info();
-        if (d.ok && ((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_takes_pair(gu_type, d_type)) return true;
+        strata::prefill::hip_prompt::Card card{};
+        card.ok = d.ok;
+        card.w12 = d.w12;
+        card.g1151 = d.g1151;
+#if defined(STRATA_HIP_GFX1150)
+        card.g1150 = d.g1150;
+#else
+        card.g1150 = false;
+#endif
+        card.g11_wmma = d.g11_wmma;
+        card.g11 = d.g11;
+        card.rx7900xt = strata::core::rdna23_rx7900xt();
+        card.rdna23_exact = strata::core::rdna23_exact();
+        card.halo_q4_fast = strata::core::halo_q4_fast();
+        card.n_ff_256 = (D_ROWS_K % 256 == 0);
+        card.tq_geo_ok = (D_ROWS_K <= D_ROWS_N && D_ROWS_K % 128 == 0 && GU_ROWS_K % 128 == 0);
+        card.has_x16 = true;
+        card.req_dm16 = true;
+        card.r9700_moe = r9700_fused_moe_on();
+        card.r9700_w12p = r9700_w12p_wanted();
+        card.r9700_h12p = r9700_h12p_wanted();
+        card.kqp_r9700 = kqp_r9700_pf_on();
+        card.kqp_r9700_w12p = kqp_r9700_w12p_wanted();
+        card.kqp_r9700_h12p = kqp_r9700_h12p_wanted();
+        card.kqp_strix = kqp_strix_pf_on();
+        card.kqp_strix_h11p = kqp_strix_h11p_wanted();
+        static const bool h11p_f16_2 = [] { const char* v = std::getenv("STRATA_PF_F16"); return v != nullptr && v[0] == '2'; }();
+        static const bool nvfp4_w4a8 = [] { const char* v = std::getenv("STRATA_PREFILL_NVFP4"); return v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0; }();
+        card.h11p_f16_2 = h11p_f16_2;
+        card.nvfp4_w4a8 = nvfp4_w4a8;
+        card.f16_req = f16::requested();
+        card.f16_kq23_on = f16_kq23_requested();
+        card.q8d_f16_def = q8d_f16_default(d);
+        card.kq_on = kq_on();
+        card.iqd_on = iqd_hip_requested();
+        card.q50_on = q50_on(d);
+        card.q8d_on = q8d_hip_requested();
+        card.q8gu_on = q8gu_hip_requested();
+        card.q6k_on = q6k_hip_requested();
+        card.tq_gyro_s = tq_hip_pair(d, true, false);
+        card.tq_gyro_m = tq_hip_pair(d, false, true);
+        card.fused_env = env;
+        card.gfx12_prompt_defaults = strata::core::kGfx12PromptDefaultsOn;
+        card.gfx12_iq2s_def = gfx12_iq2s_default();
+        card.gfx12_iq2x_def = gfx12_iq2x_default();
+        const auto p = strata::prefill::hip_prompt::prompt_path(card, gu_type, d_type);
+        if (p != strata::prefill::hip_prompt::Path::kFallback) {
+            if (p == strata::prefill::hip_prompt::Path::kW11 && env >= 0 && !d.w12 &&
+                !card.iqd_on && !card.q8gu_on && !card.q6k_on && !card.tq_gyro_s && !card.tq_gyro_m &&
+                !((gu_type == T_Q4_K || gu_type == T_Q5_K) && card.rx7900xt && !card.rdna23_exact && card.kq_on)) {
+                return requested();
+            }
+            return true;
+        }
+        return false;
     }
 #endif
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (STRATA_PF_FUSED=1) until tested there.
@@ -4432,17 +4625,37 @@ __attribute__((noinline)) static void hip_launch_w11(unsigned grid, const Batch&
 #endif
 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
+    const bool req_dm16 = want_dm16 || g_dm16_want;
+    bool dm16_used = false;
     g_dm16_used = false;
+    if (dm16_out != nullptr) *dm16_out = false;
+    struct Dm16OutGuard {
+        bool& used;
+        bool* out;
+        ~Dm16OutGuard() {
+            g_dm16_used = used;
+            if (out != nullptr) *out = used;
+        }
+    } dm16_guard{dm16_used, dm16_out};
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+    // #8706 / #11581: guard against a null expert blob pointer before launching any kernel so a failed staging
+    // or evicted slot never causes an opaque GPU illegal memory access.
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null expert pointer for expert %d (range [%d,%d), gu_type=%d, d_type=%d)\n",
+                         e, b.e0, b.e1, g.gu_type, g.d_type);
+            return;
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
         if (d.kqp_active && strata::core::kqp_cuda_fast()) {
             const KqpStageCaps caps = kqp_stage_caps(d, g.gu_type, g.d_type);
             if (caps.ok()) {
-                experts_native_kqp(d, caps, b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, g_dm16_used);
+                experts_native_kqp(d, caps, b, g, n_expert, n, scratch, xa, src, ha, dm, stream, req_dm16, dm16_used);
                 return;
             }
         }
@@ -4452,8 +4665,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     constexpr bool t75_missing = false;
 #endif
 #if !defined(__HIPCC__)
-    // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
+    // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up, only pairs whose epilogue writes 32-wide code sums are covered)
+    const bool kqd_pair = kKqDownGeo &&
+        ((d.kqd && (((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) ||
+                    (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) ||
+                    (g.gu_type == T_IQ4_XS && g.d_type == T_Q5_K))) ||
+         (d.kqd4 && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_IQ4_XS || g.gu_type == T_IQ3_S) && g.d_type == T_Q4_K));
 #else
     const bool kqd_pair = ud4_pair(g.gu_type, g.d_type, d);
 #endif
@@ -4478,11 +4695,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // STRATA_PF_P1A=1 (gfx11 WMMA; p1a_input set only then): gate/up and down on moe_p1a.cu's kernels, H as FP16 in `ha`, the down rows as FP16 in `dm`
-        if (g_p1a_x16 != nullptr && g_dm16_want && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
+        if (g_p1a_x16 != nullptr && req_dm16 && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             p1a::gate_up(b, g, tb.ts, tb.tiles, tb.off, tiles, g_p1a_x16, src, ha, s);
             p1a::down(b, g, tb.ts, tb.tiles, tb.off, tiles, ha, dm, s);
-            g_dm16_used = true;
+            dm16_used = true;
             g_p1a_used = true;
             ck(cudaGetLastError(), "experts_native (P1A)");
             return;
@@ -4495,8 +4712,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const uint8_t* xa8 = (const uint8_t*) xa;
             uint8_t* ha8 = (uint8_t*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
 #define STRATA_NW12_GU(T) hip_launch_w12p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nw12_blocks_wgp<T, true, false>()), b, g, tb, xa8, src, ha8, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M:   STRATA_NW12_GU(T_IQ1_M);   break;
@@ -4552,8 +4769,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             _Float16* h16 = (_Float16*) ha;
             const bool exact_moe = (strata::core::kqp_r9700_exact() && kqp_r9700_h12p_wanted()) || r9700_exact_moe_on() ||
                 (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UNPACK", false));
-            const bool d16_h = g_dm16_want && !exact_moe;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16 && !exact_moe;
+            dm16_used = d16_h;
             static const bool bk32_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_BK32", true);
             static const bool t64_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_T64", false);
             static const bool dirb_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_DIRB", false);
@@ -4632,8 +4849,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t items_d = (tiles / PC::TPI + (b.e1 - b.e0)) * (D_ROWS_N / PC::BMr);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
             hip_launch_pp890<PC, true, false>((unsigned) std::min<int64_t>(items_gu, (int64_t) d.sms * pp890_blocks<PC, true, false>()), b, g, tb, x16, src, h16, nullptr, s);
             if (d16_h) hip_launch_pp890<PC, false, true>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, true>()), b, g, tb, h16, src, nullptr, dm, s);
             else hip_launch_pp890<PC, false, false>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, false>()), b, g, tb, h16, src, nullptr, dm, s);
@@ -4648,8 +4865,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
 #define STRATA_NH_GU(T) hip_launch_h11p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M: STRATA_NH_GU(T_IQ1_M); break;
@@ -4707,8 +4924,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             uint8_t* ha8 = (uint8_t*) ha;
             const unsigned g_rd_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / 128), (int64_t) d.sms * 8);
             const unsigned g_rd_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / 128), (int64_t) d.sms * 8);
-            const bool d16_rd = g_dm16_want;
-            g_dm16_used = d16_rd;
+            const bool d16_rd = req_dm16;
+            dm16_used = d16_rd;
             if (g.gu_type == T_Q6_K)
                 k_gfx1151_regdirect_wmma_q6k_t<true, false><<<g_rd_gu, 128, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
             else
@@ -4738,8 +4955,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         static const bool kq_occ = [] { const char* v = std::getenv("STRATA_PF_KQ_OCC"); return v != nullptr && v[0] == '1'; }();
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
-                            (kq_occ && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K));
-        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL || (kq_occ && g.d_type == T_Q5_1);
+                            (kq_occ && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_Q6_K));
+        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL || (kq_occ && (g.d_type == T_Q5_1 || g.d_type == T_Q5_K || g.d_type == T_Q6_K || g.d_type == T_Q4_K));
 #endif
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
@@ -4755,11 +4972,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
         // f16_gu / f16_d (gfx12's WMMA layout differs, so it keeps the int8 kernels)
         const bool f16 = !d.w12 && f16::requested();
+        const bool f16_kq23_gu = (g.gu_type != T_Q2_K && g.gu_type != T_Q3_K) || f16_kq23_requested();
+        const bool f16_kq23_d = (g.d_type != T_Q2_K && g.d_type != T_Q3_K) || f16_kq23_requested();
         const bool f16_q8d = !f16 && g.d_type == T_Q8_0 && q8d_f16_default(d);   // (the Q8_0 down only)
         const bool f16_wide = f16::pick_bn(n, n_expert) == 2 * kTileRows;
         // STRATA_PF_DM16 (the prompt path asks per call): when this layer's down runs on an F16 kernel its rows go to `dm` as FP16 (moe_combine16 reads them)
-        const bool d16 = g_dm16_want && ((f16 && (f16kq::covers_down(g.d_type) || f16_d(g.d_type))) || f16_q8d);
-        g_dm16_used = d16;
+        const bool d16 = req_dm16 && ((f16 && ((f16_kq23_d && f16kq::covers_down(g.d_type)) || f16_d(g.d_type))) || f16_q8d);
+        dm16_used = d16;
 #define STRATA_F16_LAUNCH(T, GU, NFB, ACT, OUT, DM) do { \
     const unsigned grid_f = (unsigned) std::max<int64_t>(1, tiles * (NFB)); \
     if (d16 && !(GU)) { \
@@ -4768,7 +4987,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (f16_wide) native_f16_kernel<T, GU, 2 * kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
     else native_f16_kernel<T, GU, kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
 } while (0)
-        if (f16 && f16kq::covers(g.gu_type)) f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, xa8, src, ha8, s);
+        if (f16 && f16_kq23_gu && f16kq::covers(g.gu_type)) f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, xa8, src, ha8, s);
         else if (f16 && f16_gu(g.gu_type)) {
 #define STRATA_F16_GU(T) STRATA_F16_LAUNCH(T, true, f16::GU_NFB, xa8, ha8, nullptr)
             switch (g.gu_type) {
@@ -4803,7 +5022,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
 #undef STRATA_NW_GU
 #define STRATA_NW_D(T) do { if (occ_d) hip_launch_w11<T, false, true>(g_d, b, g, tb, ha8, src, nullptr, dm, s); else hip_launch_w11<T, false, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s); } while (0)
-        if (f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s, d16);
+        if (f16 && f16_kq23_d && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s, d16);
         else if ((f16 && f16_d(g.d_type)) || f16_q8d) {
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);
@@ -4852,13 +5071,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         w.e0 = b.e0;
         w.e1 = b.e1;
         std::copy(b.blob, b.blob + (b.e1 - b.e0), w.blob);
-        experts_native(w, g, n_expert, n, scratch, xa, src, ha, dm, stream);
+        experts_native(w, g, n_expert, n, scratch, xa, src, ha, dm, stream, req_dm16, dm16_out);
+        if (dm16_out != nullptr) dm16_used = *dm16_out;
         return;
     }
     // the launch's gate/up kernel is a staging instance: the tile rule then takes 128 rows (the gate/up is about two thirds of the layer; a down that is not staged, Q2_0 or Q8_0 or Q5_0,
     // still ran faster in the 128-row tile with it: IQ3_S / Q2_0 on the RTX A4000, RESULTS-P4-SM.md S1).  Either kernel staged: the blob check.
     // (kKqDownGeo: Qwen4's K-quant pairs are wide_pair too, the class the Qwen3.6 engine measured its 128-row tile line on: the same shapes, 256 experts top 8, K = 2048 / 512)
-    const bool staged = sw_on(g.gu_type, true) || (kKqDownGeo && sw_on(g.d_type, false) && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
+    const bool staged = sw_rule_on(g.gu_type, true) || (kKqDownGeo && sw_rule_on(g.d_type, false) && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
     const bool wide = g.gu_type == T_Q6_K || g.gu_type == T_Q8_0 || (kKqDownGeo && strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));   // wide: the Q6_K / Q8_0 gate/up class of the sm_86 tile line (40+ SMs)
     const int ww = launch_ww(b, g, n, n_expert, staged, wide, strata::prefill::fused_tile::kq_flash_kind(g.gu_type, g.d_type));   // (the staging check inside: a launch that fails it takes the unstaged 64-row kernel; the last argument: Flash-Next's K-quant pairs)
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
@@ -4882,7 +5102,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
         const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
-        const bool kqd_down = kKqDownGeo && d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);   // the Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
+        const bool kqd_down = kKqDownGeo && ((d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) || (d.kqd4 && g.d_type == T_Q4_K));   // the Q4_K / Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
         if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_down) {
             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
             std::exit(1);
@@ -4892,11 +5112,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
         if constexpr (kKqDownGeo) {
             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
-                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
-                const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
-                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q4_K ? d.occ_kqd4 : g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+                const bool d16 = req_dm16 && (g.d_type == T_Q4_K ? d.dm16_q4k : g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
+                if (g.d_type == T_Q4_K) launch<T_Q4_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                else if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
                 dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
                 ck(cudaGetLastError(), "experts_native");
                 return;
@@ -4944,7 +5165,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
         if (iq_down_format(g.d_type)) {
-            const unsigned grid = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq_down);
+            const unsigned grid = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (d.t75 ? d.occ_t75d : d.occ_iq_down));   // (Turing: IQ3_S only, t75_setup's)
             switch (g.d_type) {
                 case T_IQ2_XXS: launch<T_IQ2_XXS, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
                 case T_IQ2_XS: launch<T_IQ2_XS, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s); break;
@@ -4976,24 +5197,30 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else {
         bool kq_done = false;
         if constexpr (kKqDownGeo) {
-            if (g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
+            if (g.d_type == T_Q4_K) {   // UD-IQ4_XS / UD-Q3_K_XL: IQ4_XS or IQ3_S gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
                 const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
-                const bool d16 = g_dm16_want && d.dm16_q4k;
+                const bool d16 = req_dm16 && d.dm16_q4k;
                 launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
+                kq_done = true;
+            } else if (g.d_type == T_Q5_K) {   // UD-Q4_K_S / UD-Q4_K_M / UD-Q5_K_S: IQ4_XS gate/up with a Q5_K down (kqd_pair checked d.kqd above)
+                const unsigned g5 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd5);
+                const bool d16 = req_dm16 && d.dm16_q5k;
+                launch<T_Q5_K, false>(ww, g5, b, g, tb, ha, src, nullptr, dm, s, d16);
+                if (d16) dm16_used = true;
                 kq_done = true;
             } else if (g.d_type == T_Q6_K) {   // a Q6_K gate/up (UD-Q6_K_XL) with a Q6_K down (kqd_pair checked d.kqd above): the K-quant set's Q6_K down instance and occupancy
                 const unsigned g6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd6);
-                const bool d16 = g_dm16_want && d.dm16_q6k;
+                const bool d16 = req_dm16 && d.dm16_q6k;
                 launch<T_Q6_K, false>(ww, g6, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
                 kq_done = true;
             }
         }
         if (!kq_done) {
             if constexpr (D_ROWS_K % 256 == 0) {
                 if (g.d_type == T_IQ4_XS) {
-                    const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq4xs_d);
+                    const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (d.t75 ? d.occ_t75d : d.occ_iq4xs_d));   // (Turing: t75_setup's)
                     launch<T_IQ4_XS, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
                 } else {
                     launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
@@ -5013,9 +5240,20 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
+    (void) want_dm16;
     g_dm16_used = false;
+    if (dm16_out != nullptr) *dm16_out = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+    // #8706 / #11581: guard against a null expert blob pointer before launching any kernel so a failed staging
+    // or evicted slot never causes an opaque GPU illegal memory access.
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null expert pointer for expert %d (range [%d,%d), gu_type=%d, d_type=%d)\n",
+                         e, b.e0, b.e1, g.gu_type, g.d_type);
+            return;
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)

@@ -23,9 +23,10 @@ from strata_cli.launch import runner as R, settings as S
 from strata_control import nemochonk_family as F
 from strata_control import nemochonk_fit as N
 
-#: the options nc_engine.mm main() parses (nc/metal 0048114509, lines 1842-1864); the test keeps ENGINE flags a subset of them
+#: the options nc_engine.mm main() parses; the test keeps METAL_ENGINE_FLAGS a subset of them
 METAL_PARSES = {"--version", "--model", "--metallib", "--prompts", "--out", "--gen", "--ctx", "--all-logits", "--trace", "--max-blocks", "--bench", "--bench-m", "--gemm-min", "--fuse-max", "--no-mps",
-                "--no-pipe", "--serve", "--eos", "--golden-in", "--golden-out", "--no-mpp", "--spec-pack", "--draft-k"}
+                "--no-pipe", "--serve", "--eos", "--golden-in", "--golden-out", "--no-mpp", "--spec-pack", "--draft-k",
+                "--kv-resident", "--kv-grow", "--no-kv-grow"}
 
 
 def ns(**kw):
@@ -61,9 +62,9 @@ class Plan(unittest.TestCase):
 
     def test_the_mac_drafts_with_the_spec_pack_when_the_shard_is_given(self):
         self.assertTrue(F.DEFAULT_DMTP5_METAL)
-        self.assertFalse(F.DEFAULT_DMTP5)                                            # CUDA / HIP / SYCL stay off (release decision of 12-18 21:15)
+        self.assertFalse(F.DEFAULT_DMTP5)                                            # the unknown-backend answer (0.2.35.1: cuda / hip follow default_dmtp5's card rule)
         self.assertTrue(F.default_dmtp5("metal"))
-        self.assertFalse(F.default_dmtp5("cuda"))
+        self.assertFalse(F.default_dmtp5("cuda"))                                    # no card known: off
         p = N.launch_plan("Compact", [], 64.0, backend="metal", ctx=65536, dmtp5_path="/m/NemoChonk-Nano-95B-A7B-DMTP5.strata")
         self.assertEqual(p["args"], ["--ctx", "65536", "--spec-pack", "/m/NemoChonk-Nano-95B-A7B-DMTP5.strata"])
         self.assertEqual((p["dmtp5"], p["dmtp5_planned"], p["mtp"]), (True, True, True))
@@ -71,8 +72,11 @@ class Plan(unittest.TestCase):
         self.assertEqual(off["args"], ["--ctx", "65536"])
         self.assertEqual((off["dmtp5"], off["dmtp5_planned"]), (False, False))
         self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["dmtp5_planned"], True)   # wanted: setup fetches the shard
-        cuda = N.launch_plan("Compact", [{"index": 0, "vram_gb": 32.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
-        self.assertNotIn("--dmtp5", cuda["args"])                                    # the CUDA default stays off
+        cuda = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertIn("--dmtp5", cuda["args"])                                       # 0.2.35.1: an RTX 5090 (BW_BIG) drafts by default with ncx's --dmtp5, not --spec-pack
+        self.assertNotIn("--spec-pack", cuda["args"])
+        other = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertNotIn("--dmtp5", other["args"])                                   # a Turing card has no DMTP-5 chain: plain
 
     def test_the_flags_are_the_metal_programs(self):
         for flag in N.METAL_ENGINE_FLAGS.values():
@@ -134,6 +138,31 @@ class Launcher(unittest.TestCase):
             args = K.engine_args({**self.CFG, F.DMTP5_CONFIG_KEY: "/m/D", "args": [*self.CFG["args"], "--dmtp5", "/old"]})
             self.assertEqual(args, [*self.CFG["args"], "--spec-pack", "/m/D"])
             self.assertEqual(K.engine_args(dict(self.CFG)), self.CFG["args"])
+
+    def test_mac_forwards_kv_resident_and_kv_grow_in_runner_and_serve(self):
+        sys.path.insert(0, str(ROOT))
+        from serve import nemochonk_kind as K
+        off = R.apply_choices(dict(self.CFG), S.LaunchSettings(family="nemochonk", kv_resident=0, kv_grow=False))
+        self.assertEqual(off["kv_resident"], 0)
+        self.assertIs(off["kv_grow"], False)
+        self.assertEqual(off["args"][off["args"].index("--kv-resident") + 1], "0")
+        self.assertIn("--no-kv-grow", off["args"])
+        self.assertNotIn("--kv-grow", off["args"])
+
+        on = R.apply_choices(dict(self.CFG), S.LaunchSettings(family="nemochonk", kv_resident=16384, kv_grow=True))
+        self.assertEqual(on["kv_resident"], 16384)
+        self.assertIs(on["kv_grow"], True)
+        self.assertEqual(on["args"][on["args"].index("--kv-resident") + 1], "16384")
+        self.assertIn("--kv-grow", on["args"])
+        self.assertNotIn("--no-kv-grow", on["args"])
+
+        with mock.patch("strata_control.user_args.capture", return_value=[]):
+            served_off = K.engine_args({**self.CFG, "kv_resident": 0, "kv_grow": False})
+            self.assertEqual(served_off[served_off.index("--kv-resident") + 1], "0")
+            self.assertIn("--no-kv-grow", served_off)
+            served_on = K.engine_args({**self.CFG, "kv_resident": 8192, "kv_grow": True})
+            self.assertEqual(served_on[served_on.index("--kv-resident") + 1], "8192")
+            self.assertIn("--kv-grow", served_on)
 
     def test_the_picture_choice_resolves_to_off_on_a_mac(self):
         r = object.__new__(R.Runner)
@@ -264,7 +293,7 @@ class Rows(unittest.TestCase):
         self.assertIsNotNone(fam)
         self.assertFalse(fam["images"])
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact"})
+        self.assertEqual(set(sizes), set(F.offered_builds()))
         for s in sizes.values():
             self.assertFalse(s["images"])
             self.assertNotEqual(s.get("offered"), False)

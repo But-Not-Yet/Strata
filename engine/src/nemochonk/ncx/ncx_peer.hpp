@@ -33,20 +33,25 @@ struct PeerPlan {
     double share0 = 0;           // achieved heat share of the primary, mean over layers
     double worst_layer_share0_err = 0;
     int n_moe = 0, n_exp = 0;
+    bool out_of_room = false;    // set when the plan failed because the two cards lack room (not a malformed pack or share)
 };
 
 // cap_bytes: expert bytes each card can hold. target_share0: heat share the primary should serve (0 < s < 1).
 bool peer_plan_owner(const Pack& pack, const uint64_t cap_bytes[2], double target_share0, PeerPlan& out, std::string& err);
+
+// Fill only the peer by descending prior. The primary keeps its dynamic pool.
+bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string& err);
 
 class PeerExperts {
 public:
     ~PeerExperts();
     // dev0/dev1: CUDA device ids; st0: the engine's stream on dev0; xs0: the engine's expert scratch on dev0.
     // Allocates the peer-side scratch only; shards are uploaded by load_shards().
-    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err);
+    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool = false);
     // free bytes on dev1 after init() (what the peer shard may use)
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
+    bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
@@ -54,14 +59,15 @@ public:
     double peer_wait_ms() const { return 0; }
 
     // ---- per MoE layer (all calls are asynchronous) ----
-    // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // 1) on st0 after router + down projection: send ids, weights and latent to the peer and start its expert kernels.
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
-    // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
+    // 3) on st0 when the routed output is needed: wait for the peer rows (or Task 20 Blackwell AllReduce) and combine
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
+    bool sm120_allreduce() const { return sm120_ar_; }
 
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
@@ -72,7 +78,8 @@ public:
     static constexpr int kDirectMaxT = 8;
 
 private:
-    bool direct_ = true, timing_ = false;
+    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
+    bool direct_ = true, timing_ = false, sm120_ar_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
     uint32_t* d_c0_ = nullptr;    // per-card call counters
@@ -87,13 +94,18 @@ private:
     ExpDesc* d_tab1_ = nullptr;
     uint8_t* d_e8p1_ = nullptr;
     int32_t* d_ids1_ = nullptr;
+    float* d_wts1_ = nullptr;
     __nv_bfloat16* d_lat1_ = nullptr;
+    float* d_part1_ = nullptr;    // Task 20 AllReduce local partial sum [8, 768]
+    float* d_ar_sum1_ = nullptr;  // Task 20 AllReduce sum landing [8, 768]
     ExpertScratch xs1_;
     // primary (dev0) side
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
     float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_part0_ = nullptr;   // Task 20 AllReduce local partial sum [8, 768]
+    float* d_ar_sum0_ = nullptr; // Task 20 AllReduce sum landing [8, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
     // staging (no P2P)
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]

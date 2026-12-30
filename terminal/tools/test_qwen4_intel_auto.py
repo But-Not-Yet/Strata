@@ -19,36 +19,46 @@ def name(build):
 
 class SyclAutoRule(unittest.TestCase):
     def test_the_numbers_come_from_the_fit_table(self):
-        for b in ("Compact", "Balanced"):
+        for b in ("Compact", "Balanced", "Ultra"):
             self.assertEqual(qwen4_fit.sycl_auto_mtp_need_gib(b), qwen4_fit.vram_need_gib(b, qwen4_fit.DEFAULT_CONTEXT, mtp=True, kv="int8"))
         for b in F.GSQ_BUILDS:
             self.assertEqual(qwen4_fit.sycl_auto_mtp_need_gib(b), qwen4_fit.gguf_vram_min_gib(b))
-        for b in ("Ultra", *[g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS], "nonsense", None):
+        for b in (g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS):
+            self.assertEqual(qwen4_fit.sycl_auto_mtp_need_gib(b), qwen4_fit.sycl_drafter_need_gib(b, "mtp"), b)
+        for b in ("nonsense", None):
             self.assertIsNone(qwen4_fit.sycl_auto_mtp_need_gib(b), b)
 
-    def test_ud_builds_and_ultra_are_plain_on_every_card(self):
-        for b in ("Ultra", *[g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS]):
-            for vram in (6.0, 8.0, 16.0, 24.0, 32.0, 48.0, 96.0):
-                self.assertFalse(qwen4_fit.mtp_auto_on(vram, False, b, None, "sycl"), (b, vram))
-                self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), vram * 1024.0), (b, vram))
-                self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=vram * 1024.0), "off", (b, vram))
+    def test_ud_builds_and_ultra_follow_fit_for_mtp_and_use_dflash2_on_battlemage(self):
+        for b in ("Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q6_K_XL"):
+            need = qwen4_fit.sycl_auto_mtp_need_gib(b)
+            self.assertIsNotNone(need, b)
+            # MTP auto on SYCL requires the whole build to fit; spills remain plain for MTP
+            self.assertFalse(qwen4_fit.mtp_auto_on(need - 0.5, False, b, None, "sycl"), b)
+            self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), (need - 0.5) * 1024.0), b)
+            self.assertTrue(qwen4_fit.mtp_auto_on(need + 0.5, False, b, None, "sycl"), b)
+            self.assertFalse(drafting.qwen4_auto_plain("sycl", name(b), (need + 0.5) * 1024.0), b)
+            # U1: Auto on Battlemage (default/bmg archs) picks DFlash2; Alchemist falls back to MTP when resident or off when spilling
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["bmg-g31"], vram_mib=(need - 0.5) * 1024.0), "dflash2", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["acm-g10"], vram_mib=(need + 0.5) * 1024.0), "mtp", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["acm-g10"], vram_mib=(need - 0.5) * 1024.0), "off", b)
 
     def test_tiers_and_gsq_need_the_whole_build_on_the_card(self):
-        for b in ("Compact", "Balanced", *F.GSQ_BUILDS):
+        for b in ("Compact", "Balanced", "Ultra", *F.GSQ_BUILDS):
             need = qwen4_fit.sycl_auto_mtp_need_gib(b)
             self.assertFalse(qwen4_fit.mtp_auto_on(need - 0.5, False, b, None, "sycl"), b)
             self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), (need - 0.5) * 1024.0), b)
             self.assertTrue(qwen4_fit.mtp_auto_on(need + 0.5, False, b, None, "sycl"), b)
             self.assertFalse(drafting.qwen4_auto_plain("sycl", name(b), (need + 0.5) * 1024.0), b)
-            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=(need + 0.5) * 1024.0), "mtp", b)
-            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=(need - 0.5) * 1024.0), "off", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["acm-g10"], vram_mib=(need + 0.5) * 1024.0), "mtp", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["acm-g10"], vram_mib=(need - 0.5) * 1024.0), "off", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["bmg-g31"], vram_mib=(need + 0.5) * 1024.0), "dflash2", b)
 
     def test_an_8_gb_card_and_a_card_nobody_can_read_are_plain(self):
         for b in ("Compact", "GSQ-RCO-IQ2_S"):
             self.assertFalse(qwen4_fit.mtp_auto_on(8.0, False, b, None, "sycl"))
             self.assertFalse(qwen4_fit.mtp_auto_on(None, False, b, None, "sycl"))
             self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), None))
-            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=None), "off")
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=["acm-g10"], vram_mib=None), "off")
 
     def test_a_shared_memory_igpu_is_plain(self):
         for b in ("Compact", "Balanced", "GSQ-RCO-IQ3_S"):
@@ -147,22 +157,25 @@ class NamedDrafterNeedsTheBuildOnTheCard(unittest.TestCase):
 
     def test_the_numbers(self):
         self.assertTrue(qwen4_fit.sycl_drafter_unfit("UD-Q6_K_XL", 31.79, "mtp"))
-        self.assertTrue(qwen4_fit.sycl_drafter_unfit("UD-Q6_K_XL", 31.79, "dflash2"))
+        self.assertFalse(qwen4_fit.sycl_drafter_unfit("UD-Q6_K_XL", 31.79, "dflash2"))      # 0.2.37: DFlash2 stays ON under spill on SYCL BMG (128/128 exact, +87% TG)
         self.assertTrue(qwen4_fit.sycl_drafter_unfit("UD-Q8_K_XL", 31.79, "mtp"))
+        self.assertFalse(qwen4_fit.sycl_drafter_unfit("UD-Q8_K_XL", 31.79, "dflash2"))
         for b in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "Compact", "Balanced", "Ultra", "GSQ-RCO-IQ3_S"):
             for d in ("mtp", "dflash2"):
                 self.assertFalse(qwen4_fit.sycl_drafter_unfit(b, 31.79, d), (b, d))
         self.assertTrue(qwen4_fit.sycl_drafter_unfit("UD-Q4_K_XL", 24.0, "mtp"))
         self.assertTrue(qwen4_fit.sycl_drafter_unfit("Compact", 12.0, "mtp"))
+        self.assertFalse(qwen4_fit.sycl_drafter_unfit("Compact", 12.0, "dflash2"))
         self.assertFalse(qwen4_fit.sycl_drafter_unfit("UD-Q6_K_XL", None, "mtp"))           # unknown video memory
         self.assertFalse(qwen4_fit.sycl_drafter_unfit("nonsense", 8.0, "mtp"))
 
     def test_choice_and_decision(self):
-        for d in ("mtp", "dflash2"):
-            self.assertEqual(drafting.choice_of(d, model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70), "off", d)
-            dec = drafting.decide(d, model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
-            self.assertEqual((dec.drafter, dec.note), ("off", drafting.QWEN4_SYCL_NOFIT), d)
-            self.assertEqual(drafting.choice_of(d, model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70), d if d == "mtp" else drafting.choice_of(d, model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70))
+        self.assertEqual(drafting.choice_of("mtp", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70), "off")
+        dec = drafting.decide("mtp", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
+        self.assertEqual((dec.drafter, dec.note), ("off", drafting.QWEN4_SYCL_NOFIT))
+        self.assertEqual(drafting.choice_of("dflash2", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70), "dflash2")
+        self.assertNotEqual(drafting.decide("dflash2", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70).note, drafting.QWEN4_SYCL_NOFIT)
+        self.assertEqual(drafting.choice_of("mtp", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70), "mtp")
         self.assertEqual(drafting.decide("mtp", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70).drafter, "mtp")
         self.assertEqual(drafting.decide("mtp", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=None).drafter, "mtp")      # unknown card: as before
         self.assertIn("does not fit in video memory", drafting.QWEN4_SYCL_NOFIT)
@@ -192,11 +205,10 @@ class NamedDrafterNeedsTheBuildOnTheCard(unittest.TestCase):
                 return server.engine_args(cfg, str(exe), announce=False)
 
     def test_the_start_argv(self):
-        for mode in ("mtp", "dflash2"):
-            argv = self.start("UD-Q6_K_XL", "sycl", mode, self.B70)
-            for flag in ("--mtp", "--mtp-q4", "--mtp-hnorm", "--draft", "--draft-model"):
-                self.assertNotIn(flag, argv, (mode, flag))
-            self.assertEqual(argv[argv.index("--spec") + 1], "2", mode)                 # plain + lookup
+        argv = self.start("UD-Q6_K_XL", "sycl", "mtp", self.B70)
+        for flag in ("--mtp", "--mtp-q4", "--mtp-hnorm", "--draft", "--draft-model"):
+            self.assertNotIn(flag, argv, ("mtp", flag))
+        self.assertEqual(argv[argv.index("--spec") + 1], "2", "mtp")                 # plain + lookup
         argv = self.start("UD-Q4_K_XL", "sycl", "mtp", self.B70)
         self.assertIn("--mtp", argv)
         self.assertIn("--mtp-q4", argv)
@@ -228,8 +240,9 @@ class WhatTheLinesSay(unittest.TestCase):
             self.assertEqual(drafting.qwen4_plain_note(be), drafting.QWEN4_PLAIN)
         self.assertEqual(drafting.qwen4_plain_note("hip"), drafting.QWEN4_PLAIN_HIP)         # AMD: a spilled tier (test_qwen4_hip_spill_plain.py)
         d = drafting.decide("auto", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
-        self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_PLAIN_SYCL))
-        self.assertNotIn("experts don't all fit", d.note)                       # UD-Q4_K_XL is resident on a B70: the CUDA sentence would be false
+        self.assertEqual(d.drafter, "mtp")
+        d = drafting.decide("auto", model_name=name("UD-Q6_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
+        self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_SYCL_NOFIT))
         d = drafting.decide("auto", model_name=name("GSQ-RCO-IQ3_S"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
         self.assertEqual(d.drafter, "mtp")
         d = drafting.decide("auto", model_name=name("Ultra"), family="qwen4-35b-a3b", backend="cuda", archs=["sm_89"], vram_mib=24 * 1024.0)
@@ -251,8 +264,8 @@ class WhatTheLinesSay(unittest.TestCase):
 
     def test_the_plan_line_follows_the_real_decision(self):
         auto_q4 = self.plan_line("UD-Q4_K_XL", "auto", self.B70)
-        self.assertTrue(auto_q4.startswith("Drafting: off ("), auto_q4)
-        self.assertIn("plain decoding with lookup is as fast as the draft layer", auto_q4)
+        self.assertEqual(auto_q4, "Drafting: MTP sidecar (on; --mtp off turns it off)")
+        self.assertTrue(self.plan_line("UD-Q6_K_XL", "auto", self.B70).startswith("Drafting: off ("))
         self.assertTrue(self.plan_line("UD-Q6_K_XL", "mtp", self.B70).startswith("Drafting: off (the draft layer is off for this build on this card"))
         self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")        # it fits: the draft layer stays
         self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")
@@ -288,7 +301,7 @@ class WhatTheLinesSay(unittest.TestCase):
             pack.mkdir()
             exe = root / ("strata.exe" if os.name == "nt" else "strata")
             exe.write_bytes(b"strata stub\n--mtp-draft-vocab FILE (or --mtp DIR\n--draft-fallback\n")
-            for build, mode, vram in (("UD-Q6_K_XL", "mtp", self.B70), ("UD-Q6_K_XL", "dflash2", self.B70), ("Compact", "mtp", 8 * 1024.0), ("Compact", "dflash2", 8 * 1024.0)):
+            for build, mode, vram in (("UD-Q6_K_XL", "mtp", self.B70), ("Compact", "mtp", 8 * 1024.0)):
                 if build == "Compact":
                     args = F.engine_args(m / "Qwen4-35B-A3B-Compact.strata", ple=m / "ple.gguf", ctx=131072, device=0, backend="sycl")
                     cfg = {"exe": str(exe), "arch": F.ARCH, "backend": "sycl", "model_name": name(build), "args": args, "qwen4_mtp": str(m / "MTP.strata"), "qwen4_mtp_mode": "auto", "drafting": mode}
@@ -299,40 +312,51 @@ class WhatTheLinesSay(unittest.TestCase):
                 with mock.patch.object(drafting, "hardware_for", return_value=("sycl", [])), mock.patch.object(server, "drafting_vram_mib", return_value=vram), redirect_stdout(buf):
                     server.engine_args(cfg, str(exe), announce=True)
                 self.assertEqual(buf.getvalue().count("does not fit in video memory"), 1, (build, mode, buf.getvalue()))
+            for build, vram in (("UD-Q6_K_XL", self.B70), ("Compact", 8 * 1024.0)):
+                if build == "Compact":
+                    args = F.engine_args(m / "Qwen4-35B-A3B-Compact.strata", ple=m / "ple.gguf", ctx=131072, device=0, backend="sycl")
+                    cfg = {"exe": str(exe), "arch": F.ARCH, "backend": "sycl", "model_name": name(build), "args": args, "qwen4_mtp": str(m / "MTP.strata"), "qwen4_mtp_mode": "auto", "drafting": "dflash2"}
+                else:
+                    args = F.gguf_engine_args(m / "trunk40.gguf", m / "shard2.gguf", pack=pack, profile=m / "profile.bin", ctx=65536, kv="int8", backend="sycl")
+                    cfg = {"exe": str(exe), "arch": F.ARCH, "backend": "sycl", "model_name": name(build), "args": args, "qwen4_mtp": str(rt), "qwen4_mtp_mode": "auto", "drafting": "dflash2"}
+                buf = io.StringIO()
+                with mock.patch.object(drafting, "hardware_for", return_value=("sycl", [])), mock.patch.object(server, "drafting_vram_mib", return_value=vram), redirect_stdout(buf):
+                    server.engine_args(cfg, str(exe), announce=True)
+                self.assertEqual(buf.getvalue().count("does not fit in video memory"), 0, (build, "dflash2", buf.getvalue()))
 
 
-class NoKvResidentOnIntel(unittest.TestCase):
-    """GATE-INTEL (B70, 0.1.78 engine, UD-Q4_K_XL, 4K prompt, 64 greedy tokens): the default `--kv-resident 32768` at 128K changes the answer from the first token (0/64 against the 20K reference) and decodes 15%
-    slower (137 against 161 tok/s); the same 128K and 64K starts without it are 64/64.  Intel Arc gets no --kv-resident from setup; CUDA, HIP and Metal keep it."""
+class KvResidentUnlockedOnIntel(unittest.TestCase):
+    """Strata 0.2.37 (B70, SYCL BMG): `--kv-resident 32768` at 128K verified 64/64 exact parity on both Compact-v3 and UD-Q4_K_XL with only 1.0-1.5% decode overhead, and stable 256K context.
+    Intel Arc now receives the same `--kv-resident` args as CUDA, HIP and Metal."""
 
     def test_the_function(self):
         self.assertEqual(F.kv_resident_args(24, 64, 131072), ["--kv-resident", "32768"])
         self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="cuda"), ["--kv-resident", "32768"])
         self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="hip"), ["--kv-resident", "32768"])
-        self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="sycl"), [])
-        self.assertEqual(F.kv_resident_args(31.79, 64, 131072, kv="int8", backend="SYCL"), [])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="sycl"), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(31.79, 64, 131072, kv="int8", backend="SYCL"), ["--kv-resident", "32768"])
 
     def test_the_run_config_arguments(self):
-        for be in ("cuda", "hip", "metal", None):                      # the other backends write what they wrote before (the identity run compares the bytes)
+        for be in ("cuda", "hip", "metal", "sycl", None):
             args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=24.0, ram_gb=64.0, backend=be)
             self.assertEqual(args[args.index("--kv-resident") + 1] if "--kv-resident" in args else None, "32768", be)
-        cuda =F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=24.0, ram_gb=64.0, backend="cuda")
-        self.assertIn("--kv-resident", cuda)
         sycl = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=31.79, ram_gb=64.0, backend="sycl")
-        self.assertNotIn("--kv-resident", sycl)
+        self.assertIn("--kv-resident", sycl)
+        self.assertEqual(sycl[sycl.index("--kv-resident") + 1], "32768")
         self.assertIn("--max-context", sycl)
         self.assertEqual(sycl[sycl.index("--max-context") + 1], "131072")
         tier = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/ple.gguf", ctx=131072, device=0, kv="int8", backend="sycl")
         self.assertNotIn("--kv-resident", tier)
 
 
-class Q2KXLisIntelOnly(unittest.TestCase):
-    def test_hidden_everywhere_but_sycl(self):
-        for be in ("cuda", "hip", "metal", None):
-            self.assertIsNotNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", be), be)
-            self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds(be))
-        self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "sycl"))
-        self.assertIn("GSQ-RCO-Q2_K_XL", F.offered_builds("sycl"))
+class Q2KXLOfferedOnCudaHip(unittest.TestCase):
+    """ISTA's Q2_K_XL build's routed types are all covered by the same source files; a user has hardware-run it on CUDA (RTX 5070 Ti), but it is still untested on AMD. Hidden only on Metal (unsupported routed pairs); Intel Arc was its first target."""
+    def test_hidden_only_on_metal(self):
+        for be in ("cuda", "hip", "sycl", None):
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", be), be)
+            self.assertIn("GSQ-RCO-Q2_K_XL", F.offered_builds(be))
+        self.assertIsNotNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "metal"))
+        self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds("metal"))
 
     def test_the_0_2_29_app_never_sees_it(self):
         import os
@@ -349,9 +373,9 @@ class Q2KXLisIntelOnly(unittest.TestCase):
             row = F.GGUF_QUANTS[b]
             self.assertEqual(row["revision"], "57c1c9fe6aeb68330d48cbe970f17e514896ba88")
             self.assertIn("offset", row["mtp_patch"])
-            self.assertEqual(row["backends"], ("cuda", "hip", "sycl"))
+            self.assertEqual(row["backends"], ("cuda", "hip", "sycl", "metal"))
         self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
-        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("sycl",))
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("cuda", "hip", "sycl"))
 
 
 class SyclTierDflash2WithoutTheFlags(unittest.TestCase):

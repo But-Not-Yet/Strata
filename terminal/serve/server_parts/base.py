@@ -161,6 +161,15 @@ HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
 
 
+# Qwen4-35B-A3B's chat template (qwen4_dialect.py) writes only `Reasoning effort is set to <word>.`
+# at the start of Turn-0's system message (optionally followed by `\n\n# Tools\n\n...`), without the
+# trailing period here so a BPE token merging `.\n\n` stays intact on the splice boundary.
+QWEN4_EFFORT_SWAPS = (
+    ("Reasoning effort is set to xhigh", "Reasoning effort is set to low"),
+    ("Reasoning effort is set to high", "Reasoning effort is set to low"),
+)
+
+
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
@@ -174,6 +183,25 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 
 
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+
+
+LOOP_CHAIN_WORDS = 300           # #10001: consecutive words with no sentence punctuation and no line break
+
+
+_CHAIN_BREAK = re.compile(r"[\n.!?;:()\[\]{}]")
+
+
+def reasoning_word_chain(text: str, min_words: int = LOOP_CHAIN_WORDS) -> bool:
+    """#10001: True when the trailing reasoning has at least `min_words` words with no sentence punctuation or line break."""
+    if not text:
+        return False
+    tail = text[-16384:]
+    segments = _CHAIN_BREAK.split(tail)
+    for seg in reversed(segments):
+        words = re.findall(r"[A-Za-z0-9_']+", seg)
+        if len(words) >= min_words:
+            return True
+    return False
 
 
 def reasoning_repeat_coverage(text):
@@ -207,7 +235,9 @@ def focused_recovery_prompt(tok, ids, generated):
     """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
     every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
     `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
+    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted.
+    For Qwen4 prompts, only the Turn-0 header immediately after `<|im_start|>system\\n` (ending Turn-0 with `.` or
+    followed by `.\\n\\n# Tools\\n\\n`) is lowered so quoted text in user or client system instructions never matches."""
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None
@@ -218,6 +248,17 @@ def focused_recovery_prompt(tok, ids, generated):
     for i in range(len(head) - len(old) + 1):
         if head[i:i + len(old)] == old:
             return ids[:i] + new + ids[i + len(old):] + list(generated)
+    prefix = tok.encode("<|im_start|>system\n", parse_special=True)
+    if prefix and head[:len(prefix)] == prefix:
+        for high, low in QWEN4_EFFORT_SWAPS:
+            old = tok.encode(high, parse_special=False)
+            j = len(prefix) + len(old)
+            if not old or head[len(prefix):j] != old:
+                continue
+            tail = tok.decode(head[j:j + 16])
+            if (len(head) - j <= 16 and tail == ".") or tail.startswith(".\n\n# Tools\n\n"):
+                new = tok.encode(low, parse_special=False)
+                return ids[:len(prefix)] + new + ids[j:] + list(generated)
     return None
 
 

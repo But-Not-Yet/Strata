@@ -20,6 +20,8 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+
+#include "strata/core/tap_plan.hpp"
 #include <functional>
 
 #include <sycl/sycl.hpp>
@@ -29,6 +31,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/vhead_bitplane_sycl.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/sycl_batch_indirect.hpp"
@@ -40,6 +43,8 @@
 #include <chrono>
 #include <string>
 #include <vector>
+
+namespace strata::kernels { class SyclBitplaneHead; }
 
 namespace strata::core {
 
@@ -76,6 +81,10 @@ class Verifier {
 public:
     Verifier() = default;
     ~Verifier();
+#if defined(STRATA_HAVE_Q4S)
+    // Called once before graph capture, after all required allocations.
+    void prepare_q4s_hc(size_t spare_bytes);
+#endif
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
@@ -103,6 +112,11 @@ public:
     /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+
+    /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
+    void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
+    void pack_qwen4_decode_weights(size_t reserve_bytes);
+    bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -367,6 +381,10 @@ private:
     enum class HeadDemand : uint8_t { GreedyOnly, AllSampled, Mixed };
     HeadDemand classify_batch_head_demand(int S) const;
     uint64_t head_demand_greedy_ = 0, head_demand_sampled_ = 0, head_demand_mixed_ = 0;
+    std::unique_ptr<strata::kernels::SyclBitplaneHead> vhead_bp_;
+    mutable bool vhead_logits_stale_ = false;
+    mutable int vhead_last_t_ = 0;
+    void materialize_vhead_logits() const;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
@@ -504,6 +522,12 @@ private:
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
 
+    std::vector<std::pair<const void*, uint8_t*>> qwen4_decode_packed_;
+    bool qwen4_shared_packed_ = false;
+    uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
+    bool qwen4_hc_up_q6_ = false;
+    uint8_t* qwen4_hc_down_ = nullptr;         ///< adjacent down and inject images per layer and half
+    bool qwen4_hc_down_q8_ = false;
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -531,6 +555,7 @@ private:
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
+    int32_t* h_tok_pos_ = nullptr; int32_t* m_tok_pos_ = nullptr; // T per-token positions (Wave-3 kvpack)
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
@@ -564,7 +589,7 @@ private:
 
     // device
     void* arena_ = nullptr;
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *tok_pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
@@ -586,6 +611,8 @@ private:
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
 #if defined(STRATA_HAVE_Q4S)
+    bool q4s_hc_mixed_ = false;
+    uint8_t* q4s_hc_ = nullptr; // Optional lossless verifier image. Prefill keeps using the BF16 projections.
     float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
     float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]
     float* q4s_act_ = nullptr;    // Q4S (.strata): SwiGLU/S_xd + FWHT-128 scratch [max_t * top_k, n_ff]

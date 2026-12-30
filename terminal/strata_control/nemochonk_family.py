@@ -15,6 +15,7 @@ a source set by hand (config key "nemochonk_source", environment STRATA_NEMOCHON
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -34,9 +35,16 @@ HF_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"      # the repository r
 ORIGINAL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 REPO = ORIGINAL_REPO                        # PR #10138's name for the original (BF16 + MXFP4 safetensors) model
 FILE_PREFIX = "NemoChonk-Nano-95B-A7B-"
-BUILDS = ("Ultra", "Compact")
+OFFICIAL_BUILDS = ("Ultra", "Compact")
+CHIPS_BUILDS = ("CHiPS-Ultra", "CHiPS-Compact")
+BUILDS = OFFICIAL_BUILDS + CHIPS_BUILDS
 DEFAULT_BUILD = "Ultra"
-MODEL_FILES = {"Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata", "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata"}
+MODEL_FILES = {
+    "Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
 DMTP5_FILE = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
 VISION_FILE = "NemoChonk-Nano-95B-A7B-Vision.strata"
 #: the tokenizer folder next to the packs (what serve and the engine read): tekken.json is the engine's tokenizer, tokenizer.json + chat_template.jinja the Python side's
@@ -46,12 +54,38 @@ TOKENIZER_JSON_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
 GENERATION_CONFIG_FILE = "generation_config.json"
 
+#: Kujirachan CHiPS-Abliterated .strata packs (Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata @ 4df19563).
+#: Remote filenames on Hugging Face match official Ultra/Compact; locally stored under distinct CHiPS-Abliterated filenames so both coexist cleanly and share DMTP5, Vision, and tokenizer/.
+CHIPS_REPO = "Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata"
+CHIPS_REVISION = "4df19563a6ffb0e1cb9b54263d86ecca28671766"
+CHIPS_MODEL_FILES = {
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
+CHIPS_FILES = {
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata": (50_699_124_736, "e4ed55bb3d7fd320cef9a0674c7431bdd3842f381643051fd40aabfc1d42c28c"),
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata": (38_153_666_560, "ff4e94d1bb4841fcc9a6a0d54c1f51a2e7158b4be9e69e042d498ab87cdb10a4"),
+}
+#: Map non-colliding local filename -> upstream repository filename for HTTP download URLs.
+REMOTE_FILENAMES = {
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata": "NemoChonk-Nano-95B-A7B-Compact.strata",
+}
+
 #: file name -> (bytes, sha256).  The packs live at the repo root, the tokenizer files under tokenizer/ (keys here are the bare names; TOKENIZER_FILES says which are the second kind).
 FILES = {
     "NemoChonk-Nano-95B-A7B-Ultra.strata": (50_699_124_736, "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c"),
     "NemoChonk-Nano-95B-A7B-Compact.strata": (38_153_666_560, "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812"),
+    **CHIPS_FILES,
     "NemoChonk-Nano-95B-A7B-DMTP5.strata": (1_075_544_064, "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"),
     "NemoChonk-Nano-95B-A7B-Vision.strata": (1_742_110_720, "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
+}
+#: Exact routed-expert Section 4 byte totals of the pinned .strata packs (sum of all 14,336 Section 3 entries; #10948).
+EXPERT_BYTES = {
+    "Ultra": 45_325_910_016,         # 42.213043 GiB -> 42.22 GiB covers 100% of routed experts
+    "Compact": 32_981_778_432,       # 30.716675 GiB -> 30.72 GiB covers 100% of routed experts
+    "CHiPS-Ultra": 45_325_910_016,   # Kujirachan CHiPS leaves Section 4 routed experts untouched
+    "CHiPS-Compact": 32_981_778_432,
 }
 TOKENIZER_FILES = {
     "tekken.json": (33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
@@ -69,7 +103,102 @@ TOKENIZER_NEEDED = ("tekken.json", "tokenizer.json", "chat_template.jinja", "gen
 BUILD_ABOUT = {
     "Ultra": "the full-quality build (47.22 GiB): the experts keep their 4.25-bit MXFP4; best quality, needs about 47 GiB of video memory + RAM together for full speed",
     "Compact": "the small build (35.53 GiB): part of the experts are re-coded to 3 and 2 bits; fits a PC with 40 GiB of video memory + RAM together at close to Ultra's quality",
+    "CHiPS-Ultra": "Kujirachan CHiPS-Abliterated Ultra (47.22 GiB): abliterated Strata pack (62 trunk tensors edited, MXFP4 experts untouched, exact same size as Ultra); shares official DMTP5, Vision, and tokenizer",
+    "CHiPS-Compact": "Kujirachan CHiPS-Abliterated Compact (35.53 GiB): abliterated compact Strata pack (62 trunk tensors edited, exact same size as Compact); shares official DMTP5, Vision, and tokenizer",
 }
+BUILD_CREDIT = {
+    "Ultra": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
+    "Compact": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
+    "CHiPS-Ultra": "Kujirachan CHiPS-Abliterated",
+    "CHiPS-Compact": "Kujirachan CHiPS-Abliterated",
+}
+
+# ---- GSQ-RCO GGUF builds (official ISTA-DASLab non-uniform GGUFs; unified ncx runtime) ----
+#: Published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ e91443894077 (URL pinned in data/nemochonk-sources.json).
+GSQRCO_RELEASED = True
+GSQRCO_SOURCE_BASE = ""
+GSQRCO_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+GSQRCO_REVISION = "e91443894077fb5c48c426c242fe05e277bf9137"
+GSQRCO_SHOW_ENV = "STRATA_NEMOCHONK_GSQRCO_SHOW"
+GSQRCO_SOURCE_ENV = "STRATA_NEMOCHONK_GSQRCO_SOURCE"
+#: Recommended GGUFs for NemoChonk, ordered smartest (IQ3_S, 99.9%) -> smallest (IQ2_XXS, 26.21 GiB).
+GSQRCO_BUILDS = (
+    "GSQ-RCO-IQ3_S",
+    "GSQ-RCO-IQ3_XXS",
+    "GSQ-RCO-IQ2_S",
+    "GSQ-RCO-IQ2_XS",
+    "GSQ-RCO-IQ2_XXS",
+)
+GSQRCO_SMARTEST_BUILD = "GSQ-RCO-IQ3_S"
+GSQRCO_SMALLEST_BUILD = "GSQ-RCO-IQ2_XXS"
+GSQRCO_MODEL_FILES = {
+    "GSQ-RCO-IQ3_S": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+    "GSQ-RCO-IQ3_XXS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+    "GSQ-RCO-IQ2_S": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "GSQ-RCO-IQ2_XS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+    "GSQ-RCO-IQ2_XXS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+}
+#: Exact verified byte sizes & SHA-256 hashes from ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ e91443894077.
+GSQRCO_FILES = {
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": (39_965_122_144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf": (37_009_231_456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf": (34_051_706_464, "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf": (31_086_095_968, "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf": (28_141_301_344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
+}
+#: Backward-compatible aliases (old staging names & gsq/rco shorthands -> canonical official ISTA-DASLab build ID; bare IQ* stays in COMMUNITY_SIZES).
+GSQRCO_ALIASES = {
+    "gsq-3.25": "GSQ-RCO-IQ3_S",
+    "gsq-rco-3.25": "GSQ-RCO-IQ3_S",
+    "gsq-iq3_s": "GSQ-RCO-IQ3_S",
+    "rco-iq3_s": "GSQ-RCO-IQ3_S",
+    "gsq-3.0": "GSQ-RCO-IQ3_XXS",
+    "gsq-3.00": "GSQ-RCO-IQ3_XXS",
+    "gsq-rco-3.0": "GSQ-RCO-IQ3_XXS",
+    "gsq-rco-3.00": "GSQ-RCO-IQ3_XXS",
+    "gsq-iq3_xxs": "GSQ-RCO-IQ3_XXS",
+    "rco-iq3_xxs": "GSQ-RCO-IQ3_XXS",
+    "gsq-2.75": "GSQ-RCO-IQ2_S",
+    "gsq-rco-2.75": "GSQ-RCO-IQ2_S",
+    "gsq-iq2_s": "GSQ-RCO-IQ2_S",
+    "rco-iq2_s": "GSQ-RCO-IQ2_S",
+    "gsq-2.5": "GSQ-RCO-IQ2_XS",
+    "gsq-2.50": "GSQ-RCO-IQ2_XS",
+    "gsq-rco-2.5": "GSQ-RCO-IQ2_XS",
+    "gsq-rco-2.50": "GSQ-RCO-IQ2_XS",
+    "gsq-iq2_xs": "GSQ-RCO-IQ2_XS",
+    "rco-iq2_xs": "GSQ-RCO-IQ2_XS",
+    "gsq-2.25": "GSQ-RCO-IQ2_XXS",
+    "gsq-rco-2.25": "GSQ-RCO-IQ2_XXS",
+    "gsq-iq2_xxs": "GSQ-RCO-IQ2_XXS",
+    "rco-iq2_xxs": "GSQ-RCO-IQ2_XXS",
+}
+#: Verified GGUF header memory breakdown (GiB): compact trunk in VRAM, BF16 token_embd in host RAM, routed MoE experts.
+GSQRCO_LAYOUT = {
+    "GSQ-RCO-IQ3_S": {"trunk_gib": 2.56, "embd_ram_gib": 1.50, "experts_gib": 33.16},
+    "GSQ-RCO-IQ3_XXS": {"trunk_gib": 2.48, "embd_ram_gib": 1.50, "experts_gib": 30.49},
+    "GSQ-RCO-IQ2_S": {"trunk_gib": 2.36, "embd_ram_gib": 1.50, "experts_gib": 27.86},
+    "GSQ-RCO-IQ2_XS": {"trunk_gib": 2.20, "embd_ram_gib": 1.50, "experts_gib": 25.25},
+    "GSQ-RCO-IQ2_XXS": {"trunk_gib": 2.18, "embd_ram_gib": 1.50, "experts_gib": 22.54},
+}
+GSQRCO_BUILD_ABOUT = {
+    "GSQ-RCO-IQ3_S": "Recommended GGUF (Smartest, 37.22 GiB): 99.9% base quality; compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; shares official DMTP5 & Vision",
+    "GSQ-RCO-IQ3_XXS": "Recommended GGUF (Near-lossless, 34.47 GiB): 99.8% base quality; compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
+    "GSQ-RCO-IQ2_S": "Recommended GGUF (Balanced, 31.71 GiB): 98.7% base quality; compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; ~95% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XS": "Recommended GGUF (Compact, 28.95 GiB): 95.0% base quality; compact 2.20 GiB trunk + 1.50 GiB RAM embeddings + 25.25 GiB MoE; fits 100% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XXS": "Recommended GGUF (Smallest, 26.21 GiB): 95.8% base quality; compact 2.18 GiB trunk + 1.50 GiB RAM embeddings + 22.54 GiB MoE; fits 32 GB VRAM easily & high 24 GB residency",
+}
+GSQRCO_BUILD_CREDIT = {
+    b: "ISTA-DASLab GSQ-RCO"
+    for b in GSQRCO_BUILDS
+}
+BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
+GSQRCO_VISION_GPU_MIN_GIB = 24.0    # unified with VISION_GPU_MIN_GIB (24 GiB; >=23 GiB w/ 1 GiB slack): CPU (0 VRAM) on <23 GiB discrete cards, GPU on >=24 GB / UMA (matches App & standing rule; #11378 auto CPU fallback protects GPU OOM)
+ALL_BUILDS = GSQRCO_BUILDS + BUILDS
+ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
+ALL_FILES = {**GSQRCO_FILES, **FILES}
+ALL_BUILD_ABOUT = {**GSQRCO_BUILD_ABOUT, **BUILD_ABOUT}
+BUILD_ABOUT.update(GSQRCO_BUILD_ABOUT)
 LICENSE_NOTE = "Mistral 5 Ecosystem Open-Weight License (the model card of mistralai/NemoChonk-Nano-95B-A7B-Preview)"
 
 # ---- the model's own numbers ----
@@ -139,8 +268,8 @@ METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the
 #:   windows-x86_64: cuda, hip        linux-x86_64: cuda, hip        linux-aarch64: cuda (DGX Spark)        macos-arm64: metal (no pictures: nemochonk_family.METAL_NO_PICTURES_WORDS)
 #: sycl (Intel Arc) is False on EVERY row in 0.2.35 and says SYCL_LATER_WORDS.
 SHIPPED_BACKENDS = {
-    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},       # 0.2.35: AMD (HIP, RDNA2-4 + Strix Halo) and Intel Arc B70 (SYCL, ncsy engine); each is still offered only where the feed has the engine row
-    "linux-x86_64": {"cuda": True, "hip": True, "sycl": False, "metal": False},        # 0.2.35: AMD (HIP) when the feed has the Linux row (engine_offered); Intel Arc on Linux is a later version
+    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},       # 0.2.35+: AMD (HIP, RDNA2-4 + Strix Halo) and Intel Arc B70 (SYCL, ncsy engine); each is still offered only where the feed has the engine row
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},         # 0.2.44 (P11): AMD (HIP) and Intel Arc (SYCL, ncsy engine) when the feed has the Linux row (engine_offered)
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},      # DGX Spark (0.2.35: the GB10 row, golden-checked on the release build)
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
@@ -153,7 +282,7 @@ METAL_MIN_MACOS = 27
 METAL_WORKING_SET_FRACTION = 0.75
 METAL_HEADROOM_GIB = 3.0
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
-                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows), a DGX Spark or an Apple Silicon Mac.")
+                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -244,16 +373,145 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
+#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the rule below (default_dmtp5: the drafting cards, draft_arch) turns it on where it helps.
 DEFAULT_DMTP5 = False
 #: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
 #: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
 DEFAULT_DMTP5_METAL = True
+#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish; rule narrowed by the coordinator 15:3x from live-qa-lin's runs on the live engines): drafting is ON by default only on the cards whose engine
+#: arch table drafts with the DMTP-5 chain (ncx_arch.hpp `spec_mtp = true`): BW_BIG (sm_120 with 160 SMs or more: RTX 5090, RTX PRO 6000 Blackwell) and RDNA4 (gfx1200 / gfx1201: R9700, RX 9070 /
+#: 9060), discrete, and only when the plan keeps DRAFT_MIN_RESIDENT (40 %) of the experts in video memory (ncx serve turns speculative decoding off below that, ncx_main.cu g_serve_spec).  Measured
+#: there on the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %.  Everywhere else a loaded DMTP-5 never drafts
+#: (Ampere / Ada / BW_SMALL / GB10 / RDNA3 / RDNA3.5 / RDNA2: spec_mtp false; the 3090 OOMed with it) - so OFF, and an explicit `--mtp on` there is said plainly and the shard is not loaded
+#: (DRAFT_NOT_ON_THIS_CARD_WORDS): no download, no video memory, no crash.  Strix Halo (RDNA3.5, measured +4 %) and DGX Spark (GB10) are off; Intel Arc (sycl, no drafter) is off and never
+#: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
+#: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
+DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
+DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
+#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
+DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
+DRAFT_DEFAULT_MIN_VRAM_GIB = {
+    "bw_big": 15.0,
+    "bw_small": 11.5,   # 12 GB+ Blackwell (RTX 5070 11.94 GiB / 5060 Ti 16G / 5070 Ti / 5080)
+    "ada": 23.0,        # 24 GB+ Ada (RTX 4090 / RTX 6000 Ada)
+    "ampere": 23.0,     # 24 GB+ Ampere (RTX 3090 / A6000)
+    "volta": 15.0,      # 16 GB+ Volta (V100 / Quadro GV100)
+    "gb10": 0.0,        # DGX Spark unified pool
+    "rdna4": 15.0,      # R9700 / RX 9070 XT 16 GB+
+    "rdna3": 19.0,      # RX 7900 XT 20 GB / 7900 XTX 24 GB
+    "rdna35": 0.0,      # Strix Halo unified pool
+    "sycl": 15.0,       # Intel Arc Pro B70 (ncsy Fast Partial-MTP)
+}
+DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
+DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
+DRAFT_MIN_RESIDENT = 0.40                        # legacy plain-start speculative vision hold threshold
+#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB, and when pictures are read on the card, 1.9 GiB.
+DRAFT_HOLD_DMTP5_GIB = 0.35
+DRAFT_HOLD_VISION_GIB = 1.9
+#: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
+DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
+                              "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
+#: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
+DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (supported on NVIDIA Volta / Ampere / Ada / Blackwell / DGX Spark, "
+                                "AMD RDNA 3 / RDNA 4 / Strix Halo, Intel Arc B70 and Apple Silicon), so the 1 GiB drafter file is not loaded.")
 
 
-def default_dmtp5(backend: str | None = None) -> bool:
-    """The drafting default of a start on `backend`: ON for the Mac (metal), DEFAULT_DMTP5 (off) everywhere else."""
-    return DEFAULT_DMTP5_METAL if str(backend or "").lower() == "metal" else DEFAULT_DMTP5
+def _arch_number(card: dict) -> int:
+    raw = str(card.get("arch") or card.get("compute_cap") or card.get("cc") or "").strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    try:
+        return int(round(float(raw) * 10)) if "." in raw else int(raw)
+    except ValueError:
+        return 0
+
+
+def _card_vram(card: dict | None) -> float | None:
+    if not isinstance(card, dict):
+        return None
+    for k in ("total_vram_gb", "vram_gb", "vram_gib", "memory_gb", "gb"):
+        v = card.get(k)
+        if v is not None:
+            try:
+                f = float(v)
+                if f > 0:
+                    return f
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
+    """The engine's drafting class of one card ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl"), or None for a card whose engine does not draft with DMTP-5."""
+    if not isinstance(card, dict):
+        return None
+    b = str(backend or "").strip().lower()
+    vendor = str(card.get("vendor") or "").lower()
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    if b == "sycl" or vendor == "intel" or "intel" in name or "arc " in name or "bmg" in text:
+        if vendor in ("nvidia", "amd") or "nvidia" in name or "geforce" in name or "radeon" in name or "gfx" in text:
+            return None
+        return "sycl"
+    if b in ("hip", "rocm") or vendor == "amd" or "gfx" in text or "radeon" in name:
+        if "gfx1200" in text or "gfx1201" in text or any(n in name for n in ("rx 9070", "rx 9060", "r9700", "ai pro r9700")):
+            return "rdna4"
+        if "gfx1151" in text or any(n in name for n in ("strix halo", "8060s", "8050s")):
+            return "rdna35"
+        if any(g in text for g in ("gfx1100", "gfx1101", "gfx1102")) or any(n in name for n in ("rx 7900", "rx 7800", "rx 7700", "rx 7600", "w7900", "w7800")):
+            return "rdna3"
+        return None
+    if b not in ("", "cuda") or vendor not in ("", "nvidia"):
+        return None
+    cc = _arch_number(card)
+    if cc == 121 or "gb10" in name or "dgx spark" in name:
+        return "gb10"
+    if card.get("uma") or card.get("unified_gb") or card.get("integrated"):
+        return None
+    if cc == 120 or (cc == 0 and any(n in name for n in ("rtx 50", "rtx pro 6000", "rtx pro 5000", "rtx pro 4500", "rtx pro 4000"))):
+        sms = card.get("sm_count") or card.get("multiprocessors") or card.get("sms")
+        try:
+            if sms:
+                return "bw_big" if int(sms) >= DRAFT_BW_BIG_MIN_SMS else "bw_small"
+        except (TypeError, ValueError):
+            pass
+        if "laptop" in name or "mobile" in name or ("max-q" in name and "pro 6000" not in name):
+            return "bw_small"
+        return "bw_big" if any(n in name for n in DRAFT_BW_BIG_NAMES) else "bw_small"
+    if cc == 89 or (cc == 0 and any(n in name for n in ("rtx 40", "6000 ada", "5000 ada", "4500 ada", "4000 ada", "l40", "l4 "))):
+        return "ada"
+    if cc in (80, 86) or (cc == 0 and any(n in name for n in ("rtx 30", "a6000", "a5000", "a4500", "a4000", "a100", "a40", "a10"))):
+        return "ampere"
+    if cc == 70 or (cc == 0 and any(n in name for n in ("v100", "gv100", "titan v"))):
+        return "volta"
+    return None
+
+
+def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None, vram_gib: float | None = None) -> bool:
+    """The drafting default of a start (nothing said, or `auto`): ON for Metal Mac and all verified Fast Partial-MTP winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
+    gb10 DGX Spark, rdna4 16 GB+, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70); OFF for smaller/untested cards or unknown discrete cards."""
+    b = str(backend or "").strip().lower()
+    if b == "metal":
+        return DEFAULT_DMTP5_METAL
+    if b == "rocm":
+        b = "hip"
+    if b not in DRAFT_DEFAULT_BACKENDS:
+        return DEFAULT_DMTP5
+    if unified and card is None:
+        return b in ("cuda", "hip")
+    arch = draft_arch(card, b)
+    if arch not in DRAFT_DEFAULT_ARCHES:
+        return DEFAULT_DMTP5
+    min_vram = DRAFT_DEFAULT_MIN_VRAM_GIB.get(arch, 0.0)
+    card_vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    if not unified and min_vram > 0.0 and card_vram is not None and card_vram < min_vram:
+        return DEFAULT_DMTP5
+    return True
+
+
+def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
+    """The video memory a drafting start keeps free beside the engine's plan (DRAFT_HOLD_*): DMTP-5's, and the picture reader's when pictures are read on the card."""
+    return DRAFT_HOLD_DMTP5_GIB + (DRAFT_HOLD_VISION_GIB if vision_on_gpu else 0.0)
 
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
@@ -265,7 +523,8 @@ RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5
 RAM_KEEP_MAX_GIB = 8
-VRAM_RESERVE_WORK_MIB = 0
+VRAM_RESERVE_WORK_MIB = 1536
+VRAM_RESERVE_WORK_LARGE_MIB = 1024
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
 RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
 RAM_PROFILES = ("performance", "work")
@@ -279,6 +538,24 @@ def resource_profile(value) -> str:
     """"performance" or "work": the word of a run config; anything else (none written) is DEFAULT_RESOURCE_PROFILE."""
     w = str(value or "").strip().lower()
     return w if w in RAM_PROFILES else DEFAULT_RESOURCE_PROFILE
+
+
+def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
+                     headless: bool = False, unified: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666): explicit user_mib wins; 'work' holds back
+    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance', headless, and unified hold 0."""
+    if user_mib is not None:
+        try:
+            u = float(user_mib)
+            if u > 0:
+                return int(round(u))
+        except (TypeError, ValueError):
+            pass
+    if resource_profile(profile) != "work" or headless or unified:
+        return 0
+    if vram_gib is not None and float(vram_gib) > 16.5:
+        return VRAM_RESERVE_WORK_LARGE_MIB
+    return VRAM_RESERVE_WORK_MIB
 
 
 def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:
@@ -320,23 +597,31 @@ def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, 
     when it runs on the processor), never below 0 and never more than the experts need.  ncx's own default (the free RAM less 20 GiB) is the conservative rule the owner does not want."""
     free = free_ram_gib(total_gib, available_gib)
     keep = ram_reserve_gib(profile, total_gib, user_reserve_gib)
-    return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
+    room = max(0.0, free - keep - float(extra_gib or 0.0))
+    need = max(0.0, float(experts_gib or 0.0))
+    # Round up to the next 0.01 GiB when room covers it so the last few MiB of experts are not left pageable (#10948).
+    need_ceil = math.ceil(need * 100.0 - 1e-9) / 100.0
+    if need_ceil <= room + 1e-9:
+        return round(need_ceil, 2)
+    return round(min(need, room), 2)
 
 
-def vram_cap_gib(card_gib, reserve_mib=None):
-    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB): the card less that number.  None (pass no flag: ALL the card) for no number,
-    0, or a number that would leave less than VRAM_CAP_MIN_GIB."""
+def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
+    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB) or a drafting start keeps room (`hold_gib`, drafting_hold_gib): the card
+    less both.  None (pass no flag: ALL the card) for neither, or a number that would leave less than VRAM_CAP_MIN_GIB."""
     try:
         card = float(card_gib or 0.0)
         mib = float(reserve_mib) if reserve_mib not in (None, "") else 0.0
+        hold = float(hold_gib or 0.0)
     except (TypeError, ValueError):
         return None
-    if card <= 0 or mib <= 0:
+    if card <= 0 or (mib <= 0 and hold <= 0):
         return None
-    cap = card - mib / 1024.0
+    cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
-#: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: discrete cards under VISION_GPU_MIN_GIB (24 GiB, >=23 GiB with 1 GiB slack) read pictures on the processor
+#: (0 VRAM on 8/12/16/20/22 GB cards), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (RTX 3090/4090/5090, R9700, Arc B70, workstation cards)
+#: default to GPU (matching Desktop App and standing Strata Vision policy, with #11378 automatic CPU fallback on GPU vision OOM).  A person's own choice always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
 VISION_GPU_MIN_GIB = 24.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
@@ -363,27 +648,78 @@ def reasoning_level(value) -> str | None:
     return DEFAULT_REASONING
 
 
+def is_chips_build(build: str | None) -> bool:
+    """True when `build` names one of Kujirachan's CHiPS-Abliterated `.strata` packs (CHiPS-Ultra, CHiPS-Compact)."""
+    return build in CHIPS_BUILDS
+
+
+def is_chips_file(name: str | os.PathLike | None) -> bool:
+    """True when `name` names one of Kujirachan's local CHiPS-Abliterated `.strata` pack files."""
+    base = _base(name)
+    return base in {f.lower() for f in CHIPS_FILES}
+
+
+def resolve_build(name: str | None) -> str | None:
+    """Resolve canonical build ID (GSQ-RCO-IQ3_S..IQ2_XXS, Ultra, Compact, CHiPS-Ultra, CHiPS-Compact) case-insensitively, including legacy aliases."""
+    if not name:
+        return None
+    s = str(name).strip()
+    if s in ALL_BUILDS:
+        return s
+    low = s.lower()
+    for b in ALL_BUILDS:
+        if b.lower() == low:
+            return b
+    if low in GSQRCO_ALIASES:
+        return GSQRCO_ALIASES[low]
+    if low in ("chips-abliterated-ultra", "kujirachan-ultra"):
+        return "CHiPS-Ultra"
+    if low in ("chips-abliterated-compact", "kujirachan-compact"):
+        return "CHiPS-Compact"
+    return build_of_model_name(s)
+
+
+def is_gsqrco_build(build: str | None) -> bool:
+    """True when `build` names one of the 5 official ISTA-DASLab GSQ-RCO GGUF builds."""
+    return build in GSQRCO_BUILDS
+
+
+def is_gsqrco_path(path) -> bool:
+    """True when `path` names one of the GSQ-RCO GGUF builds that run on the unified `ncx` runtime."""
+    name = _base(path)
+    if not name.endswith(".gguf") or name.startswith(("mtp-", "mmproj-")):
+        return False
+    if name in {f.lower() for f in GSQRCO_MODEL_FILES.values()}:
+        return True
+    return name.startswith("nemochonk") and "gsq-rco" in name
+
+
+def is_ncx_model_path(path) -> bool:
+    """True for any NemoChonk model loaded by the unified `ncx` / `strata-nemochonk` pack runtime: `.strata` packs (excluding DMTP5/Vision companions) or GSQ-RCO `.gguf` builds."""
+    return (is_nemochonk_model_path(path) and not is_companion_path(path)) or is_gsqrco_path(path)
+
+
 def build_file(build: str = DEFAULT_BUILD) -> str:
     try:
-        return MODEL_FILES[build]
+        return ALL_MODEL_FILES[build]
     except KeyError:
         raise KeyError(build) from None
 
 
 def files_of(build: str | None = None, vision: bool = True, dmtp5: bool = DEFAULT_DMTP5) -> list[str]:
-    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted."""
+    """The model + companion files one choice needs, in download order: the model (.strata or GSQ-RCO .gguf), the Vision shard and the DMTP5 shard when wanted (`dmtp5`: the start's drafting, default_dmtp5(backend, card) when nothing is said)."""
     b = build or DEFAULT_BUILD
     return [build_file(b)] + ([VISION_FILE] if vision else []) + ([DMTP5_FILE] if dmtp5 else [])
 
 
 def size_of(name: str) -> int | None:
-    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    got = ALL_FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
     return got[0] if got else None
 
 
 def sha256_of(name: str) -> str | None:
-    got = FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
-    return got[1] if got else None
+    got = ALL_FILES.get(name) or TOKENIZER_FILES.get(str(name).rsplit("/", 1)[-1])
+    return (got[1] or None) if got else None
 
 
 def gib_of(name: str) -> float | None:
@@ -392,27 +728,45 @@ def gib_of(name: str) -> float | None:
 
 
 def model_key(build: str = DEFAULT_BUILD) -> str:
-    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-ultra."""
+    """"Ultra" -> the lower-case model id in a config's model_name: nemochonk-ultra; "GSQ-2.75" -> nemochonk-gsq-2.75."""
     return TAG + build.lower()
 
 
 def build_of_model_name(model_name: str | None) -> str | None:
-    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; the bare family name is the default build; None for any other model."""
+    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-chips-ultra" -> "CHiPS-Ultra"; "nemochonk-gsq-rco-iq3_s" -> "GSQ-RCO-IQ3_S"; the bare family name is the default build; None for any other model."""
     low = str(model_name or "").strip().lower()
     if low in (FAMILY, "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"):
         return DEFAULT_BUILD
-    for b in BUILDS:
-        if low == model_key(b):
+    for prefix in ("nemochonk-nano-95b-a7b-preview-", "nemochonk-nano-95b-a7b-", "nemochonk-"):
+        if low.startswith(prefix):
+            tail = low[len(prefix):]
+            if tail in GSQRCO_ALIASES:
+                return GSQRCO_ALIASES[tail]
+    for b in ALL_BUILDS:
+        bl = b.lower()
+        if low in (model_key(b), f"nemochonk-nano-95b-a7b-{bl}", f"nemochonk-nano-95b-a7b-preview-{bl}"):
             return b
+        if b in CHIPS_BUILDS:
+            suffix = bl.removeprefix("chips-")
+            if low in (f"nemochonk-chips-abliterated-{suffix}", f"nemochonk-nano-95b-a7b-chips-abliterated-{suffix}"):
+                return b
+        if b in GSQRCO_BUILDS:
+            suffix = bl.removeprefix("gsq-rco-")
+            if low in (f"nemochonk-{suffix}", f"nemochonk-gsq-{suffix}", f"nemochonk-nano-95b-a7b-{suffix}", f"nemochonk-nano-95b-a7b-preview-{suffix}"):
+                return b
     return None
 
 
 def build_of_file(path) -> str | None:
-    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"."""
+    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"; "…/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf" -> "GSQ-RCO-IQ3_S"."""
     name = _base(path)
-    for b, f in MODEL_FILES.items():
+    for b, f in ALL_MODEL_FILES.items():
         if name == f.lower():
             return b
+    # Backward-compatible staging filename recognition
+    for old_suffix, target_b in (("gsq-rco-3.25.gguf", "GSQ-RCO-IQ3_S"), ("gsq-rco-3.0.gguf", "GSQ-RCO-IQ3_XXS"), ("gsq-rco-2.75.gguf", "GSQ-RCO-IQ2_S"), ("gsq-rco-2.5.gguf", "GSQ-RCO-IQ2_XS"), ("gsq-rco-2.25.gguf", "GSQ-RCO-IQ2_XXS")):
+        if name.endswith(old_suffix):
+            return target_b
     return None
 
 
@@ -454,9 +808,15 @@ SOURCE_ENV = "STRATA_NEMOCHONK_SOURCE"
 SHOW_ENV = "STRATA_NEMOCHONK_SHOW"
 
 
-def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def _rehosted(src: dict, rehost) -> dict:
+    files = {k: ([rehost(u) for u in v] if isinstance(v, list) else rehost(v)) for k, v in (src.get("files") or {}).items()}
+    return {**src, "base": rehost(src["base"]) if src.get("base") else src.get("base", ""), "files": files}
+
+
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """The download sources in the order they are tried: the config's "nemochonk_source", the environment's STRATA_NEMOCHONK_SOURCE (a base URL), then the shipped list when `released` is
-    true.  Each is {"kind": "http", "base": url, "site": name?, "files": {name: url}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    true.  Each is {"kind": "http", "base": url, "site": name?, "files": {name: url}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file.
+    `rehost`: applied only to shipped Hugging Face sources (e.g. setup.hf_rehost for HF_ENDPOINT, #11548); custom sources stay as written."""
     env = os.environ if env is None else env
     out: list[dict] = []
     out += _normalise((cfg or {}).get("nemochonk_source"))
@@ -465,7 +825,8 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("released") is True:
-            out += _normalise(data.get("sources"))
+            shipped_srcs = _normalise(data.get("sources"))
+            out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
     except (OSError, ValueError):
         pass
     return out
@@ -507,7 +868,7 @@ def _normalise(item) -> list[dict]:
 
 
 def urls_for(name: str, source: dict) -> list[str]:
-    """The URL of one file at one source (a tokenizer file lives under tokenizer/ at the repository; a pack at its root)."""
+    """The URL of one file at one source (a tokenizer file lives under tokenizer/ at the repository; a pack at its root; CHiPS packs map to their upstream Ultra/Compact filenames)."""
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
@@ -515,14 +876,15 @@ def urls_for(name: str, source: dict) -> list[str]:
     if not base:
         return []
     sub = f"{TOKENIZER_DIR}/" if name in TOKENIZER_FILES else ""
-    return [f"{base}/{sub}{name}"]
+    remote_name = REMOTE_FILENAMES.get(name, name)
+    return [f"{base}/{sub}{remote_name}"]
 
 
 def local_files(folder: str | os.PathLike) -> dict[str, Path]:
-    """The pack files already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
+    """The pack and GSQ-RCO model files already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
     found: dict[str, Path] = {}
     base = Path(folder)
-    for name, (size, _sha) in FILES.items():
+    for name, (size, _sha) in ALL_FILES.items():
         p = base / name
         try:
             if p.is_file() and p.stat().st_size == size:
@@ -532,14 +894,153 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
     return found
 
 
+def local_gsqrco_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The GSQ-RCO GGUF files already in `folder` matching their verified byte sizes."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for name, (size, _sha) in GSQRCO_FILES.items():
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
+def gsqrco_released(shipped: Path | None = None) -> bool:
+    """Is the GSQ-RCO GGUF set published: True when GSQRCO_RELEASED is True (default sources) or data/nemochonk-sources.json has `"gsqrco_released": true`."""
+    if shipped is None and GSQRCO_RELEASED:
+        return True
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("gsqrco_released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def gsqrco_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
+    """Download sources for GSQ-RCO GGUF builds: config's `nemochonk_gsqrco_source`, env STRATA_NEMOCHONK_GSQRCO_SOURCE,
+    then GSQRCO_SOURCE_BASE / data/nemochonk-sources.json `gsqrco_sources` when `gsqrco_released` is true."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("nemochonk_gsqrco_source"))
+    if env.get(GSQRCO_SOURCE_ENV):
+        out += _normalise(env[GSQRCO_SOURCE_ENV])
+    if gsqrco_released(shipped):
+        shipped_srcs: list[dict] = []
+        if shipped is None and GSQRCO_SOURCE_BASE:
+            shipped_srcs += _normalise(GSQRCO_SOURCE_BASE)
+        try:
+            data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("gsqrco_released") is True:
+                shipped_srcs += _normalise(data.get("gsqrco_sources"))
+        except (OSError, ValueError):
+            pass
+        out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
+    return out
+
+
+def gsqrco_shown(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None) -> bool:
+    """Should the GSQ-RCO GGUF builds be offered: released, custom source, STRATA_NEMOCHONK_GSQRCO_SHOW=1, or a local GSQ-RCO GGUF file in `folder`."""
+    env = os.environ if env is None else env
+    if gsqrco_released(shipped) or gsqrco_sources(env, cfg, shipped) or str(env.get(GSQRCO_SHOW_ENV) or "").strip() not in ("", "0"):
+        return True
+    return bool(folder and local_gsqrco_files(folder))
+
+
+def offered_builds(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None) -> tuple[str, ...]:
+    """The builds offered right now: Ultra + Compact, plus GSQ-2.75 / GSQ-3.0 / GSQ-3.25 when `gsqrco_shown` is true."""
+    return ALL_BUILDS if gsqrco_shown(env, cfg, folder, shipped) else BUILDS
+
+
+def chips_released(shipped: Path | None = None) -> bool:
+    """Is Kujirachan's CHiPS-Abliterated .strata set published: True when data/nemochonk-sources.json has `"chips_released": true`."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("chips_released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def chips_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
+    """Download sources for Kujirachan's CHiPS-Abliterated .strata packs: config's `nemochonk_chips_source`, env STRATA_NEMOCHONK_CHIPS_SOURCE,
+    then data/nemochonk-sources.json `chips_sources` when `chips_released` is true."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("nemochonk_chips_source"))
+    if env.get("STRATA_NEMOCHONK_CHIPS_SOURCE"):
+        out += _normalise(env["STRATA_NEMOCHONK_CHIPS_SOURCE"])
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("chips_released") is True:
+            shipped_srcs = _normalise(data.get("chips_sources"))
+            out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
+    """The download sources for a single file: CHiPS-Abliterated .strata packs use `chips_sources`; GSQ-RCO GGUF files use `gsqrco_sources`; official .strata packs and tokenizer files use `sources`."""
+    if is_chips_file(name):
+        env_map = os.environ if env is None else env
+        out = chips_sources(env_map, cfg, shipped, rehost=rehost)
+        if not out:
+            out += _normalise((cfg or {}).get("nemochonk_source"))
+            if env_map.get(SOURCE_ENV):
+                out += _normalise(env_map[SOURCE_ENV])
+        return out
+    if name in GSQRCO_FILES or is_gsqrco_path(name):
+        env_map = os.environ if env is None else env
+        out = gsqrco_sources(env_map, cfg, shipped, rehost=rehost)
+        if not out:
+            # custom manual base URL (config nemochonk_source / STRATA_NEMOCHONK_SOURCE) also works for local mirrors
+            out += _normalise((cfg or {}).get("nemochonk_source"))
+            if env_map.get(SOURCE_ENV):
+                out += _normalise(env_map[SOURCE_ENV])
+        return out
+    return sources(env, cfg, shipped, rehost=rehost)
+
+
 #: The folder serve reads for a NemoChonk .strata pack: the converted tokenizer (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja) that serve writes at its start
 #: from the downloaded files in `tokenizer/`.  It must be ANOTHER folder than `tokenizer/`: the conversion writes a tokenizer.json of its own and refuses to overwrite the Hugging Face one
 #: (0.2.35 clean-machine test: with the run config pointing at `tokenizer/` serve stopped with "the model's tokenizer is missing").
 SERVE_TOKENIZER_DIR = "tokenizer-serve"
 
 
-def serve_tokenizer_dir(model_path) -> Path:
-    return Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+def _dir_writable(path: Path) -> bool:
+    """True when `path` (or its nearest existing parent) can be created and written to (False on read-only Docker :ro mounts, #10337)."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    if not cur.is_dir():
+        return False
+    probe = cur / f".strata-tok-probe-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def serve_tokenizer_dir(model_path, data_dir=None) -> Path:
+    """Where serve reads/writes the converted tokenizer (`tokenizer-serve`).
+    Uses `<model_path parent>/tokenizer-serve` when it already holds `vocab.json` or its parent is writable; falls back to a writable `--data-dir` (or STRATA_DATA_DIR / temp dir) when the model volume is read-only (:ro in Docker, #10337)."""
+    beside = Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+    if (beside / "vocab.json").is_file() or _dir_writable(beside):
+        return beside
+    import tempfile
+    base = data_dir or os.environ.get("STRATA_DATA_DIR") or os.environ.get("STRATA_HOME")
+    if base:
+        cand = Path(str(base)) / "models" / FAMILY / SERVE_TOKENIZER_DIR
+        if _dir_writable(cand):
+            return cand
+    return Path(tempfile.gettempdir()) / "strata" / FAMILY / SERVE_TOKENIZER_DIR
 
 
 def tokenizer_dir_of(model_path) -> Path | None:
@@ -559,14 +1060,37 @@ def companion_of(model_path, name: str) -> Path | None:
 
 # ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
 
+GGUF_UNSUPPORTED_WORDS = (
+    "Unsupported community NemoChonk GGUF file: strata-nemochonk runs ISTA-DASLab's official GSQ-RCO GGUFs "
+    "(GSQ-RCO-IQ3_S 37.2 GiB smartest .. GSQ-RCO-IQ2_XXS 26.2 GiB smallest) and Strata's .strata packs (Ultra / Compact). "
+    "Install one from the Models tab, or `strata launch --family nemochonk --model GSQ-RCO-IQ3_S` / `GSQ-RCO-IQ2_XXS`."
+)
+CHIPS_GGUF_UNSUPPORTED_WORDS = (
+    "Unsloth/Kujirachan NemoChonk GGUF files use quantization types (Q5_K/Q6_K/Q2_K/Q3_K/IQ1_S/MXFP4) and 2-shard splits that "
+    "strata-nemochonk does not load directly. Use Kujirachan's native CHiPS-Abliterated .strata packs instead — "
+    "they carry the exact same CHiPS edit and run natively in Strata "
+    "(install CHiPS-Ultra or CHiPS-Compact from the Models tab, or `strata launch --family nemochonk --model CHiPS-Ultra` / `CHiPS-Compact`)."
+)
+
+
+def gguf_unsupported_words(path=None) -> str:
+    """Plain refusal message for unsupported community NemoChonk GGUFs (points CHiPS-Abliterated GGUFs to Kujirachan's native CHiPS .strata packs)."""
+    name = _base(path) if path is not None else ""
+    if "chips" in name or "abliterated" in name or "kujirachan" in name:
+        return CHIPS_GGUF_UNSUPPORTED_WORDS
+    return GGUF_UNSUPPORTED_WORDS
 SAFETENSORS_SIZE = "BF16-MXFP4"
 #: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
-COMMUNITY_SIZES = (SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0", "GGUF")
+COMMUNITY_SIZES = (
+    SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0",
+    "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_XS", "IQ4_XS", "IQ4_NL",
+    "GGUF",
+)
 _QUANT_WORD = None
 
 
 def community_size(path) -> str | None:
-    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL ...), else GGUF; None for anything else."""
+    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL, IQ2_XXS, UD-IQ2_XXS ...), else GGUF; None for anything else."""
     import re
     p = Path(str(path))
     name = p.name
@@ -577,19 +1101,33 @@ def community_size(path) -> str | None:
         return None
     if not name.lower().endswith(".gguf"):
         return None
+    gsq = build_of_file(p)
+    if gsq in GSQRCO_BUILDS:
+        return gsq
     up = name.upper()
-    m = re.search(r"(UD-Q\d_K_[A-Z]+|MXFP4_MOE|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
-    word = m.group(1) if m else None
-    return word if word in COMMUNITY_SIZES else "GGUF"
+    m = re.search(r"(UD-(?:IQ\d|Q\d_K)_[A-Z]+|MXFP4_MOE|IQ\d_[A-Z]+|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
+    return m.group(1) if m else "GGUF"
 
 
-def local_model_in(folder) -> Path | None:
-    """The one model a folder of the person's own holds: one of our packs, else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+def local_model_in(folder, build: str | None = None) -> Path | None:
+    """The one model a folder of the person's own holds: an explicit model file (even when Ultra, Compact and GSQ-RCO live together), one of our packs or GSQ-RCO builds (disambiguated by `build` when several live in one folder), else a community GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
     d = Path(str(folder))
     try:
+        if d.is_file():
+            if (is_nemochonk_model_path(d) or is_nemochonk_path(d)) and not is_companion_path(d):
+                return d
+            return None
         packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
-        if len(packs) == 1:
-            return packs[0]
+        gsqs = [q for q in sorted(d.glob("*.gguf")) if is_gsqrco_path(q)]
+        ncx_models = packs + gsqs
+        if build:
+            matched = [q for q in ncx_models if build_of_file(q) == build]
+            if len(matched) == 1:
+                return matched[0]
+        if len(ncx_models) == 1:
+            return ncx_models[0]
+        if len(ncx_models) > 1:
+            return None
         ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
         if ggufs:
             firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]
@@ -653,8 +1191,8 @@ def build_run_config(
     the DMTP5 and Vision shards that sit beside the pack), for a community GGUF or the original safetensors folder PR #10138's plan_nemochonk as it was."""
     from strata_control import nemochonk_fit
     p = Path(model_path)
-    if is_nemochonk_model_path(p) and not is_companion_path(p):
-        build = build_of_file(p)
+    if is_ncx_model_path(p):
+        build = build_of_file(p) or ("GSQ-RCO-IQ3_XXS" if is_gsqrco_path(p) else DEFAULT_BUILD)
         dm = companion_of(p, DMTP5_FILE) if mtp else None
         vis = companion_of(p, VISION_FILE)
         plan = nemochonk_fit.launch_plan(build, gpus, ram_gb, ctx=ctx, dmtp5=("on" if mtp else "off"), dmtp5_path=str(mtp_gguf or dm) if (mtp_gguf or dm) else None,
