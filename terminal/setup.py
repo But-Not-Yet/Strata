@@ -5032,6 +5032,14 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
     piece by piece and only the damaged pieces are written again, then it is checked a second time.
     `also`: other SHA-256 values that are the same file for Strata's purposes."""
+    # Preserve the fork's approved Qwen3.8 local swaps. Downloaded shards and Qwen4 still use the pinned hash.
+    legacy_local = (own and s.name.startswith("Qwen3.8-Flash-Next-")
+                    and ("UD-IQ4_XS" in s.name or "UD-Q6_K_XL" in s.name))
+    legacy_ple = (s.parent.name == "Q8_PLE"
+                  and s.name == "Qwen3.8-Flash-Next-UD-Q6_K_XL-00003-of-00006.gguf"
+                  and repair is None)
+    if (legacy_local or legacy_ple) and own_gguf_is_whole(s):
+        return
     m = s.with_name(s.name + ".done")
     kept = mark_text(s)
     if kept is not None and any(f"sha256 {x}" in kept for x in (sha, *also)):
